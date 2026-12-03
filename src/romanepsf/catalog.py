@@ -199,6 +199,10 @@ def query_gaia_for_detector(
     cache_dir: Optional[Union[str, Path]] = "cache",
     precomputed_catalog: Optional[Union[str, Path]] = None,
     mag_col: str = "mag_lambda",
+    gaia_user: Optional[str] = None,
+    gaia_password: Optional[str] = None,
+    gaia_credentials_file: Optional[Union[str, Path]] = None,
+    gaia_tap_mirror: str = "auto",
 ) -> pd.DataFrame:
     """
     Fetch stellar catalog for the detector field of view with disk caching.
@@ -215,6 +219,11 @@ def query_gaia_for_detector(
         Path to an existing CSV file (e.g. commissioning master catalog).
     mag_col : str, default "mag_lambda"
         Magnitude column name.
+    gaia_user, gaia_password, gaia_credentials_file : optional
+        ESA Gaia Archive credentials (fall back to GAIA_USER, GAIA_PASSWORD,
+        GAIA_CREDENTIALS_FILE environment variables).
+    gaia_tap_mirror : str, default "auto"
+        Gaia DR3 TAP mirror ('auto', 'esa', 'irsa', 'ari', 'vizier').
 
     Returns
     -------
@@ -234,10 +243,18 @@ def query_gaia_for_detector(
     ra_cen, dec_cen, radius_deg, ra_min, ra_max, dec_min, dec_max = get_detector_sky_bounds(l2_data)
 
     # 1. Fast Spatial HEALPix Cache / Master Catalog Slice
-    from romanepsf.gaia_spatial import GaiaSpatialManager
+    from romanepsf.gaia_spatial import GaiaSpatialManager, query_gaia_cone_tap
     hpx_dir = Path(cache_dir) / "gaia_healpix" if cache_dir else Path("cache/gaia_healpix")
-    mgr = GaiaSpatialManager(cache_dir=hpx_dir, precomputed_catalog=precomputed_catalog, mag_col=mag_col)
-    
+    mgr = GaiaSpatialManager(
+        cache_dir=hpx_dir,
+        precomputed_catalog=precomputed_catalog,
+        mag_col=mag_col,
+        gaia_user=gaia_user,
+        gaia_password=gaia_password,
+        gaia_credentials_file=gaia_credentials_file,
+        gaia_tap_mirror=gaia_tap_mirror,
+    )
+
     # Check if we can slice from local HEALPix cache
     sub = mgr.get_catalog_for_bounds(ra_min, ra_max, dec_min, dec_max, mag_limit=mag_limit)
     if len(sub) > 0:
@@ -256,22 +273,18 @@ def query_gaia_for_detector(
                 clean_sub.to_csv(cache_file, index=False)
             return clean_sub
 
-    # 2. Fallback to online Gaia DR3 query via TAP ADQL
-    from astroquery.gaia import Gaia
-    adql = f"""
-    SELECT source_id, ra, dec, phot_g_mean_mag, phot_bp_mean_mag, phot_rp_mean_mag
-    FROM gaiadr3.gaia_source
-    WHERE 1 = CONTAINS(
-        POINT('ICRS', ra, dec),
-        CIRCLE('ICRS', {ra_cen:.6f}, {dec_cen:.6f}, {radius_deg:.4f})
+    # 3. Fallback to online Gaia DR3 query via authenticated TAP / mirror failover
+    df_clean, _ = query_gaia_cone_tap(
+        ra_deg=ra_cen,
+        dec_deg=dec_cen,
+        radius_deg=radius_deg,
+        mag_limit=mag_limit,
+        mirror=gaia_tap_mirror,
+        gaia_user=gaia_user,
+        gaia_password=gaia_password,
+        gaia_credentials_file=gaia_credentials_file,
+        prefer_sync=True,
     )
-    AND phot_g_mean_mag <= {mag_limit:.2f}
-    ORDER BY phot_g_mean_mag ASC
-    """
-    job = Gaia.launch_job_async(adql)
-    res = job.get_results()
-    df_gaia = res.to_pandas()
-    df_clean = sanitize_source_catalog(df_gaia, mag_col="phot_g_mean_mag")
 
     if cache_file:
         df_clean.to_csv(cache_file, index=False)

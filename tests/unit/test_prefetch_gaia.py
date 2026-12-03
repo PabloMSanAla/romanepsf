@@ -90,5 +90,5 @@ def test_prefetch_gaia_sca_filtering(tmp_path):
 
 def test_prefetch_gaia_no_files_found(tmp_path):
     """Test that prefetch_gaia_for_files raises ValueError if no valid files exist."""
-    with pytest.raises(ValueError, match="No valid input L2 ASDF files found"):
+    with pytest.raises(ValueError, match="No valid input L2 ASDF files"):
         prefetch_gaia_for_files(files=[])

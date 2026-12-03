@@ -150,6 +150,24 @@ def cli(
     ctx.obj["verbose"] = verbose
 
 
+def _apply_gaia_cli_options(
+    cfg: Config,
+    gaia_user: Optional[str],
+    gaia_password: Optional[str],
+    gaia_credentials_file: Optional[Path],
+    gaia_mirror: Optional[str],
+) -> None:
+    """Apply Gaia Archive authentication and TAP mirror overrides to PipelineConfig."""
+    if gaia_user is not None:
+        cfg.data.gaia_user = gaia_user
+    if gaia_password is not None:
+        cfg.data.gaia_password = gaia_password
+    if gaia_credentials_file is not None:
+        cfg.data.gaia_credentials_file = gaia_credentials_file
+    if gaia_mirror is not None:
+        cfg.data.gaia_tap_mirror = gaia_mirror.strip().lower()
+
+
 def _resolve_uri_inputs(
     uris: Sequence[str],
     uri_list: Optional[Path],
@@ -213,6 +231,28 @@ def _resolve_uri_inputs(
     "--mast-token",
     default=None,
     help="MAST API token for Roman Nexus streaming (overrides config data.mast_api_token and MAST_API_TOKEN env var).",
+)
+@click.option(
+    "--gaia-user",
+    default=None,
+    help="ESA Gaia Archive username (overrides data.gaia_user and GAIA_USER env var).",
+)
+@click.option(
+    "--gaia-password",
+    default=None,
+    help="ESA Gaia Archive password (prefer GAIA_PASSWORD env var or --gaia-credentials-file).",
+)
+@click.option(
+    "--gaia-credentials-file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Path to 2-line ESA Gaia credentials file (username\\npassword; overrides GAIA_CREDENTIALS_FILE env var).",
+)
+@click.option(
+    "--gaia-mirror",
+    type=click.Choice(["auto", "esa", "irsa", "ari", "vizier"], case_sensitive=False),
+    default=None,
+    help="Gaia DR3 TAP mirror ('auto' tries ESA then IRSA/ARI/VizieR on 429/503).",
 )
 @click.option(
     "--sca",
@@ -303,6 +343,10 @@ def run_command(
     uri_list: Optional[Path],
     uris: Tuple[str, ...],
     mast_token: Optional[str],
+    gaia_user: Optional[str],
+    gaia_password: Optional[str],
+    gaia_credentials_file: Optional[Path],
+    gaia_mirror: Optional[str],
     sca: Optional[str],
     input_dir: Optional[Path],
     catalog: Optional[Path],
@@ -329,6 +373,7 @@ def run_command(
         cfg.data.file_list = file_list
     if mast_token is not None:
         cfg.data.mast_api_token = mast_token
+    _apply_gaia_cli_options(cfg, gaia_user, gaia_password, gaia_credentials_file, gaia_mirror)
     uri_source = _resolve_uri_inputs(uris, uri_list, cfg)
     batch_source = uri_source if uri_source is not None else cfg.data.file_list
     if sca is not None:
@@ -477,6 +522,28 @@ def run_command(
     help="MAST API token for Roman Nexus streaming (overrides config and MAST_API_TOKEN env var).",
 )
 @click.option(
+    "--gaia-user",
+    default=None,
+    help="ESA Gaia Archive username (overrides data.gaia_user and GAIA_USER env var).",
+)
+@click.option(
+    "--gaia-password",
+    default=None,
+    help="ESA Gaia Archive password (prefer GAIA_PASSWORD env var or --gaia-credentials-file).",
+)
+@click.option(
+    "--gaia-credentials-file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Path to 2-line ESA Gaia credentials file (username\\npassword; overrides GAIA_CREDENTIALS_FILE env var).",
+)
+@click.option(
+    "--gaia-mirror",
+    type=click.Choice(["auto", "esa", "irsa", "ari", "vizier"], case_sensitive=False),
+    default=None,
+    help="Gaia DR3 TAP mirror ('auto' tries ESA then IRSA/ARI/VizieR on 429/503).",
+)
+@click.option(
     "--sca",
     "-s",
     type=SCA_PARAM,
@@ -553,6 +620,10 @@ def batch_command(
     uri_list: Optional[Path],
     uris: Tuple[str, ...],
     mast_token: Optional[str],
+    gaia_user: Optional[str],
+    gaia_password: Optional[str],
+    gaia_credentials_file: Optional[Path],
+    gaia_mirror: Optional[str],
     sca: Optional[str],
     sub_config: Optional[Path],
     catalog: Optional[Path],
@@ -577,6 +648,7 @@ def batch_command(
         cfg.data.file_list = file_list
     if mast_token is not None:
         cfg.data.mast_api_token = mast_token
+    _apply_gaia_cli_options(cfg, gaia_user, gaia_password, gaia_credentials_file, gaia_mirror)
     uri_source = _resolve_uri_inputs(uris, uri_list, cfg)
     batch_source = uri_source if uri_source is not None else cfg.data.file_list
     if batch_source is None:
@@ -698,6 +770,28 @@ cli.add_command(batch_command, name="batch-run")
     help="MAST API token for Roman Nexus streaming (overrides config and MAST_API_TOKEN env var).",
 )
 @click.option(
+    "--gaia-user",
+    default=None,
+    help="ESA Gaia Archive username (overrides data.gaia_user and GAIA_USER env var).",
+)
+@click.option(
+    "--gaia-password",
+    default=None,
+    help="ESA Gaia Archive password (prefer GAIA_PASSWORD env var or --gaia-credentials-file).",
+)
+@click.option(
+    "--gaia-credentials-file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Path to 2-line ESA Gaia credentials file (username\\npassword; overrides GAIA_CREDENTIALS_FILE env var).",
+)
+@click.option(
+    "--gaia-mirror",
+    type=click.Choice(["auto", "esa", "irsa", "ari", "vizier"], case_sensitive=False),
+    default=None,
+    help="Gaia DR3 TAP mirror ('auto' tries ESA then IRSA/ARI/VizieR on 429/503).",
+)
+@click.option(
     "--input-dir",
     "-i",
     type=click.Path(exists=True, file_okay=False, path_type=Path),
@@ -746,6 +840,10 @@ def prefetch_gaia_command(
     uri_list: Optional[Path],
     uris: Tuple[str, ...],
     mast_token: Optional[str],
+    gaia_user: Optional[str],
+    gaia_password: Optional[str],
+    gaia_credentials_file: Optional[Path],
+    gaia_mirror: Optional[str],
     input_dir: Optional[Path],
     sca: Optional[str],
     cache_dir: Optional[Path],
@@ -766,6 +864,7 @@ def prefetch_gaia_command(
         cfg.data.file_list = file_list
     if mast_token is not None:
         cfg.data.mast_api_token = mast_token
+    _apply_gaia_cli_options(cfg, gaia_user, gaia_password, gaia_credentials_file, gaia_mirror)
     if cache_dir is not None:
         cfg.data.gaia_cache_dir = cache_dir
     if catalog is not None:
@@ -834,6 +933,28 @@ cli.add_command(prefetch_gaia_command, name="prefetch")
     help="MAST API token for Roman Nexus streaming (overrides config and MAST_API_TOKEN env var).",
 )
 @click.option(
+    "--gaia-user",
+    default=None,
+    help="ESA Gaia Archive username (overrides data.gaia_user and GAIA_USER env var).",
+)
+@click.option(
+    "--gaia-password",
+    default=None,
+    help="ESA Gaia Archive password (prefer GAIA_PASSWORD env var or --gaia-credentials-file).",
+)
+@click.option(
+    "--gaia-credentials-file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Path to 2-line ESA Gaia credentials file (username\\npassword; overrides GAIA_CREDENTIALS_FILE env var).",
+)
+@click.option(
+    "--gaia-mirror",
+    type=click.Choice(["auto", "esa", "irsa", "ari", "vizier"], case_sensitive=False),
+    default=None,
+    help="Gaia DR3 TAP mirror ('auto' tries ESA then IRSA/ARI/VizieR on 429/503).",
+)
+@click.option(
     "--catalog",
     "catalog_path",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
@@ -869,6 +990,10 @@ def single_command(
     asdf_path: Optional[Path],
     uri: Optional[str],
     mast_token: Optional[str],
+    gaia_user: Optional[str],
+    gaia_password: Optional[str],
+    gaia_credentials_file: Optional[Path],
+    gaia_mirror: Optional[str],
     catalog_path: Optional[Path],
     sub_config: Optional[Path],
     canvas_size: Optional[int],
@@ -885,6 +1010,7 @@ def single_command(
     cfg.data.detectors = [detector.lower()]
     if mast_token is not None:
         cfg.data.mast_api_token = mast_token
+    _apply_gaia_cli_options(cfg, gaia_user, gaia_password, gaia_credentials_file, gaia_mirror)
     if canvas_size is not None:
         if canvas_size > 0 and canvas_size % 2 == 0:
             logger.warning(

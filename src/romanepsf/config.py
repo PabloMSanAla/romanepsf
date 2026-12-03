@@ -138,6 +138,10 @@ class DataSection:
     uri_list: Optional[Path] = None
     uris: Optional[List[str]] = None
     mast_api_token: Optional[str] = None
+    gaia_user: Optional[str] = None
+    gaia_password: Optional[str] = None
+    gaia_credentials_file: Optional[Path] = None
+    gaia_tap_mirror: str = "auto"
     sca: Optional[str] = None
     filter_name: str = "F146"
     detectors: List[str] = field(default_factory=lambda: ["wfi01"])
@@ -167,6 +171,22 @@ class DataSection:
             self.mast_api_token = None
         elif self.mast_api_token is not None:
             self.mast_api_token = str(self.mast_api_token).strip()
+        if self.gaia_user is not None and str(self.gaia_user).strip().lower() in ["none", "null", ""]:
+            self.gaia_user = None
+        elif self.gaia_user is not None:
+            self.gaia_user = str(self.gaia_user).strip()
+        if self.gaia_password is not None and str(self.gaia_password).strip().lower() in ["none", "null", ""]:
+            self.gaia_password = None
+        elif self.gaia_password is not None:
+            self.gaia_password = str(self.gaia_password)
+        if self.gaia_credentials_file is not None and str(self.gaia_credentials_file).strip().lower() in ["none", "null", ""]:
+            self.gaia_credentials_file = None
+        elif isinstance(self.gaia_credentials_file, str):
+            self.gaia_credentials_file = Path(self.gaia_credentials_file).expanduser()
+        if self.gaia_tap_mirror is None or not str(self.gaia_tap_mirror).strip():
+            self.gaia_tap_mirror = "auto"
+        else:
+            self.gaia_tap_mirror = str(self.gaia_tap_mirror).strip().lower()
         if self.sca is not None:
             self.sca = normalize_sca_id(self.sca)
         if isinstance(self.detectors, str):
@@ -624,6 +644,12 @@ class PipelineConfig:
         valid_devices = ["auto", "mps", "cuda", "cpu"]
         if self.environment.device.lower() not in valid_devices:
             raise ValueError(f"Unknown or unsupported device: '{self.environment.device}'. Valid options: {valid_devices}")
+
+        valid_gaia_mirrors = ["auto", "esa", "irsa", "ari", "vizier"]
+        if str(self.data.gaia_tap_mirror).lower() not in valid_gaia_mirrors:
+            raise ValueError(
+                f"Unknown data.gaia_tap_mirror: '{self.data.gaia_tap_mirror}'. Valid options: {valid_gaia_mirrors}"
+            )
 
     def get_torch_device(self) -> torch.device:
         """Resolve device string to torch.device object."""

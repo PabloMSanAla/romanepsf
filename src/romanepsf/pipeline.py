@@ -89,6 +89,17 @@ logger = logging.getLogger("romanepsf.pipeline")
 RomanPSFConfig = PipelineConfig
 
 
+def _gaia_auth_kwargs(cfg: Config) -> Dict[str, Any]:
+    """Extract Gaia authentication and TAP mirror settings from PipelineConfig."""
+    data_cfg = getattr(cfg, "data", None)
+    return {
+        "gaia_user": getattr(data_cfg, "gaia_user", None),
+        "gaia_password": getattr(data_cfg, "gaia_password", None),
+        "gaia_credentials_file": getattr(data_cfg, "gaia_credentials_file", None),
+        "gaia_tap_mirror": getattr(data_cfg, "gaia_tap_mirror", "auto") or "auto",
+    }
+
+
 @dataclass
 class SingleDetectorResult:
     """Complete results and metadata from single-detector ePSF synthesis."""
@@ -418,6 +429,7 @@ def process_single_detector_stamps(
                 cache_dir=cfg.data.cache_dir,
                 precomputed_catalog=None,
                 mag_col=cfg.catalog.mag_col,
+                **_gaia_auth_kwargs(cfg),
             )
 
         if cand.empty:
@@ -487,6 +499,7 @@ def process_single_detector_stamps(
                 cache_dir=cfg.data.cache_dir,
                 precomputed_catalog=None,
                 mag_col=cfg.catalog.mag_col,
+                **_gaia_auth_kwargs(cfg),
             )
             if not full_gaia.empty:
                 full_companions = project_catalog_to_pixels(
@@ -786,6 +799,7 @@ def run_single_detector(
                 cache_dir=cfg.data.cache_dir,
                 precomputed_catalog=None,
                 mag_col=cfg.catalog.mag_col,
+                **_gaia_auth_kwargs(cfg),
             )
 
         if sub_df.empty:
@@ -844,6 +858,7 @@ def run_single_detector(
                 cache_dir=cfg.data.cache_dir,
                 precomputed_catalog=None,
                 mag_col=cfg.catalog.mag_col,
+                **_gaia_auth_kwargs(cfg),
             )
             if not full_gaia_df.empty:
                 full_companions_df = project_catalog_to_pixels(
@@ -1337,10 +1352,12 @@ def _sca_file_worker_task(
         ra_c, dec_c, rad, ra_min, ra_max, dec_min, dec_max = get_detector_sky_bounds(l2_data, margin_deg=0.02)
 
         # Sub-millisecond slice from local HEALPix cache
+        gaia_kwargs = _gaia_auth_kwargs(cfg)
         mgr = GaiaSpatialManager(
             cache_dir=hpx_cache_dir or "cache/gaia_healpix",
             precomputed_catalog=master_catalog_path,
             mag_col=cfg.catalog.mag_col,
+            **gaia_kwargs,
         )
         cand = mgr.get_catalog_for_bounds(ra_min, ra_max, dec_min, dec_max, mag_limit=20.0)
 
@@ -1352,6 +1369,7 @@ def _sca_file_worker_task(
                 cache_dir=cfg.data.cache_dir,
                 precomputed_catalog=master_catalog_path,
                 mag_col=cfg.catalog.mag_col,
+                **gaia_kwargs,
             )
 
         if cand.empty:
@@ -1468,6 +1486,10 @@ def prefetch_gaia_for_files(
     gaia_cache_dir: Optional[Union[str, Path]] = None,
     master_catalog_path: Optional[Union[str, Path]] = None,
     delay_seconds: float = 1.5,
+    gaia_user: Optional[str] = None,
+    gaia_password: Optional[str] = None,
+    gaia_credentials_file: Optional[Union[str, Path]] = None,
+    gaia_tap_mirror: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Rapidly scan celestial footprints across input ASDF detector files and prefetch
@@ -1569,10 +1591,21 @@ def prefetch_gaia_for_files(
         else:
             raise ValueError(f"No valid files to scan out of {len(raw_files)} inputs.")
 
+    gaia_kwargs = _gaia_auth_kwargs(resolved_cfg)
+    if gaia_user is not None:
+        gaia_kwargs["gaia_user"] = gaia_user
+    if gaia_password is not None:
+        gaia_kwargs["gaia_password"] = gaia_password
+    if gaia_credentials_file is not None:
+        gaia_kwargs["gaia_credentials_file"] = gaia_credentials_file
+    if gaia_tap_mirror is not None:
+        gaia_kwargs["gaia_tap_mirror"] = gaia_tap_mirror
+
     mgr = GaiaSpatialManager(
         cache_dir=resolved_cache,
         precomputed_catalog=master_cat,
         mag_col=resolved_cfg.catalog.mag_col,
+        **gaia_kwargs,
     )
 
     all_required_tiles: set[int] = set()

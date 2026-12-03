@@ -24,6 +24,10 @@ data:
   file_list: null              # Path to text file listing input L2 ASDF paths or Nexus URIs
   uri_list: null               # Path to text file listing Roman Nexus/MAST URIs (one per line)
   mast_api_token: null         # Optional MAST API token (falls back to MAST_API_TOKEN env var)
+  gaia_user: null              # Optional ESA Gaia Archive username (falls back to GAIA_USER env var)
+  gaia_password: null          # Optional ESA Gaia Archive password (prefer GAIA_PASSWORD env var or gaia_credentials_file)
+  gaia_credentials_file: null  # Optional 2-line ESA Gaia credentials file (falls back to GAIA_CREDENTIALS_FILE env var)
+  gaia_tap_mirror: "auto"      # Gaia DR3 TAP mirror: 'auto' (ESA -> IRSA -> ARI -> VizieR), 'esa', 'irsa', 'ari', 'vizier'
   sca: "wfi01"                 # Target SCA (1 model per SCA)
   filter_name: "F146"
   detectors: ["wfi01"]
