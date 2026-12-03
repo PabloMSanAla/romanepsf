@@ -560,3 +560,44 @@ class TestFaintCoreSaturationRejection:
         assert len(diag["faint_stamps_used"]) == 12
         # Central peak must match true unsaturated Moffat peak within 5% (not dragged down 10x!)
         assert abs(epsf[half, half] - true_psf[half, half]) / true_psf[half, half] < 0.05
+
+
+def test_sky_boxes_stratified_with_two_box_border_margin():
+    """
+    Verify estimate_detector_sky_std_boxes excludes a 2-box (200 px) margin on all 4 edges
+    and spreads all 20 boxes across all 4 quadrants even under a strong sky gradient.
+    """
+    rng = np.random.default_rng(7)
+    ny, nx = 4088, 4088
+    yy, xx = np.indices((ny, nx), dtype=np.float32)
+    # Deliberate gradient making the top/right interior slightly brighter than bottom/left borders
+    img = (1.0 + 0.015 * ((xx + yy) / float(nx + ny))) + rng.normal(0.0, 0.01, size=(ny, nx)).astype(np.float32)
+
+    sky_bkg, sky_std, sky_box_std, n_used, details = estimate_detector_sky_std_boxes(
+        img,
+        box_size=100,
+        n_boxes=20,
+        edge_margin_boxes=2,
+        return_details=True,
+    )
+    boxes = details["boxes"]
+    assert n_used == 20
+    assert len(boxes) == 20
+    # sigma=2.0 clipped Gaussian std is ~0.77 * sigma_true (~0.0077)
+    assert 0.006 < sky_std < 0.013
+
+    # Every box must stay strictly >= 200 px (2 boxes) inside all 4 detector borders
+    for b in boxes:
+        assert b["x0"] >= 200
+        assert b["y0"] >= 200
+        assert b["x1"] <= nx - 200
+        assert b["y1"] <= ny - 200
+
+    # Boxes must populate all 4 detector quadrants evenly (5 per quadrant for 4x5 grid)
+    q_counts = [0, 0, 0, 0]
+    for b in boxes:
+        cx = 0.5 * (b["x0"] + b["x1"])
+        cy = 0.5 * (b["y0"] + b["y1"])
+        qi = (0 if cx < nx / 2 else 1) + (0 if cy < ny / 2 else 2)
+        q_counts[qi] += 1
+    assert all(c >= 4 for c in q_counts), f"Expected even spatial spread, got quadrant counts {q_counts}"

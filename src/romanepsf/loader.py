@@ -67,19 +67,21 @@ def estimate_detector_sky_std_boxes(
     erosion_iters: int = 2,
     dilation_iters: int = 5,
     min_valid_fraction: float = 0.80,
+    edge_margin_boxes: int = 2,
     return_details: bool = False,
 ) -> Union[Tuple[float, float, float, int], Tuple[float, float, float, int, Dict[str, Any]]]:
     """
     Estimate detector-level sky background and noise using quick morphological source
-    masking and unmasked sky boxes placed across the detector.
+    masking and spatially stratified unmasked sky boxes placed across the detector interior.
 
     Procedure:
     1. Initial astropy sigma_clipped_stats with sigma=clip_sigma (2.0) on finite, non-DQ pixels.
     2. Mask pixels above med_0 + detect_sigma * std_0 (0.5 sigma).
     3. Morphological 3x3 binary erosion (erosion_iters=2) followed by 3x3 dilation (dilation_iters=5).
     4. Union with DQ/non-finite effective mask.
-    5. Place up to n_boxes (20) non-overlapping box_size x box_size (100x100 px) unmasked boxes
-       spread across the detector, compute sigma-clipped (mean, std) inside each box, and measure:
+    5. Exclude a border margin of `edge_margin_boxes` (default 2 boxes = 200 px) on all 4 edges,
+       partition the interior into a spatial grid of `n_boxes` (20 -> 4x5) zones, and select the
+       least-masked box closest to each zone center. Compute sigma-clipped (mean, std) per box:
          - sky_box_std = std(box_means)  (100x100 box-to-box background dispersion)
          - sky_std_val = mean(box_stds)  (local per-pixel sky RMS, immune to large-scale gradients)
 
@@ -155,44 +157,116 @@ def estimate_detector_sky_std_boxes(
     if n_rows >= 2 and n_cols >= 2 and eff_box >= 4:
         h_crop = n_rows * eff_box
         w_crop = n_cols * eff_box
-        mask_crop = combined_mask[:h_crop, :w_crop]
-        data_crop = arr[:h_crop, :w_crop]
+        # Center the box grid symmetrically on the detector
+        y_off = (ny - h_crop) // 2
+        x_off = (nx - w_crop) // 2
+        mask_crop = combined_mask[y_off:y_off + h_crop, x_off:x_off + w_crop]
+        data_crop = arr[y_off:y_off + h_crop, x_off:x_off + w_crop]
 
         # Count masked pixels per non-overlapping eff_box x eff_box cell in O(N)
         mask_blocks = mask_crop.reshape(n_rows, eff_box, n_cols, eff_box)
         masked_counts = mask_blocks.sum(axis=(1, 3))
         total_box_pix = eff_box * eff_box
         valid_counts = total_box_pix - masked_counts
+        min_pix = int(np.ceil(min_valid_fraction * total_box_pix))
 
-        # Prefer completely unmasked boxes (0 masked pixels)
-        clean_coords = np.argwhere(masked_counts == 0)
+        # Apply interior border exclusion margin (default 2 boxes = 200 px per side),
+        # gracefully stepping down only for small synthetic arrays.
+        margin = max(0, int(edge_margin_boxes))
+        while margin > 0 and (n_rows - 2 * margin < 2 or n_cols - 2 * margin < 2):
+            margin -= 1
+        r_lo, r_hi = margin, n_rows - margin
+        c_lo, c_hi = margin, n_cols - margin
+        int_rows = r_hi - r_lo
+        int_cols = c_hi - c_lo
+
+        # Choose balanced spatial zone grid (e.g. 20 boxes -> 4 x 5 zones)
+        target_n = max(1, int(n_boxes))
+        best_pair = (1, min(target_n, int_cols))
+        best_score = (abs(best_pair[0] * best_pair[1] - target_n), abs(best_pair[0] - best_pair[1]))
+        max_zr = min(int_rows, target_n)
+        for zr in range(1, max_zr + 1):
+            zc = min(int_cols, max(1, int(round(target_n / zr))))
+            for cand_zc in (zc, min(int_cols, zc + 1), max(1, zc - 1)):
+                prod = zr * cand_zc
+                if prod < 1:
+                    continue
+                score = (abs(prod - target_n), abs(zr - cand_zc))
+                if score < best_score:
+                    best_score = score
+                    best_pair = (zr, cand_zc)
+        z_rows, z_cols = best_pair
+
+        r_edges = np.linspace(r_lo, r_hi, z_rows + 1, dtype=int)
+        c_edges = np.linspace(c_lo, c_hi, z_cols + 1, dtype=int)
+
         selected_cells: List[Tuple[int, int]] = []
+        selected_set = set()
 
-        if len(clean_coords) >= n_boxes:
-            # Spread evenly across all clean boxes spatially
-            pick_idx = np.linspace(0, len(clean_coords) - 1, n_boxes, dtype=int)
-            selected_cells = [(int(clean_coords[i, 0]), int(clean_coords[i, 1])) for i in pick_idx]
-        else:
-            # Take all 100% clean boxes first, then top least-masked cells >= min_valid_fraction
-            selected_cells = [(int(r), int(c)) for r, c in clean_coords]
-            min_pix = int(np.ceil(min_valid_fraction * total_box_pix))
-            partial_mask = (masked_counts > 0) & (valid_counts >= min_pix)
-            partial_coords = np.argwhere(partial_mask)
-            if len(partial_coords) > 0:
-                p_masked = masked_counts[partial_coords[:, 0], partial_coords[:, 1]]
-                order = np.argsort(p_masked, kind="stable")
-                need = n_boxes - len(selected_cells)
-                for idx in order[:need]:
-                    r, c = partial_coords[idx]
-                    selected_cells.append((int(r), int(c)))
+        # Pick the cleanest (least-masked) eligible cell inside each spatial zone,
+        # breaking ties by proximity to the zone center to keep boxes uniformly spread.
+        for zr in range(z_rows):
+            rs, re_ = int(r_edges[zr]), int(r_edges[zr + 1])
+            if re_ <= rs:
+                continue
+            r_mid = 0.5 * (rs + re_ - 1)
+            for zc in range(z_cols):
+                cs, ce = int(c_edges[zc]), int(c_edges[zc + 1])
+                if ce <= cs:
+                    continue
+                c_mid = 0.5 * (cs + ce - 1)
+                sub_valid = valid_counts[rs:re_, cs:ce]
+                sub_masked = masked_counts[rs:re_, cs:ce]
+                elig = np.argwhere(sub_valid >= min_pix)
+                if len(elig) == 0:
+                    continue
+                best_cell = None
+                best_key = None
+                for lr, lc in elig:
+                    gr, gc_ = rs + int(lr), cs + int(lc)
+                    if (gr, gc_) in selected_set:
+                        continue
+                    key = (int(sub_masked[lr, lc]), (gr - r_mid) ** 2 + (gc_ - c_mid) ** 2)
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_cell = (gr, gc_)
+                if best_cell is not None:
+                    selected_cells.append(best_cell)
+                    selected_set.add(best_cell)
+
+        # If any zone had zero eligible cells, top up from remaining interior eligible cells
+        # prioritizing least-masked and farthest from already-selected boxes.
+        if len(selected_cells) < target_n:
+            int_elig = np.argwhere(valid_counts[r_lo:r_hi, c_lo:c_hi] >= min_pix)
+            remaining = [
+                (r_lo + int(lr), c_lo + int(lc))
+                for lr, lc in int_elig
+                if (r_lo + int(lr), c_lo + int(lc)) not in selected_set
+            ]
+            while len(selected_cells) < target_n and remaining:
+                def _topup_key(cell: Tuple[int, int]) -> Tuple[int, float]:
+                    mc = int(masked_counts[cell[0], cell[1]])
+                    if not selected_cells:
+                        return (mc, 0.0)
+                    min_d2 = min((cell[0] - sr) ** 2 + (cell[1] - sc) ** 2 for sr, sc in selected_cells)
+                    return (mc, -float(min_d2))
+
+                pick = min(remaining, key=_topup_key)
+                selected_cells.append(pick)
+                selected_set.add(pick)
+                remaining.remove(pick)
+
+        if len(selected_cells) > target_n:
+            pick_idx = np.linspace(0, len(selected_cells) - 1, target_n, dtype=int)
+            selected_cells = [selected_cells[i] for i in pick_idx]
 
         box_stds: List[float] = []
         box_records: List[Dict[str, Any]] = []
         for br, bc in selected_cells:
-            y0, y1 = br * eff_box, (br + 1) * eff_box
-            x0, x1 = bc * eff_box, (bc + 1) * eff_box
-            sub_data = data_crop[y0:y1, x0:x1]
-            sub_valid = ~mask_crop[y0:y1, x0:x1]
+            ly0, ly1 = br * eff_box, (br + 1) * eff_box
+            lx0, lx1 = bc * eff_box, (bc + 1) * eff_box
+            sub_data = data_crop[ly0:ly1, lx0:lx1]
+            sub_valid = ~mask_crop[ly0:ly1, lx0:lx1]
             vals = sub_data[sub_valid]
             n_v = int(len(vals))
             if n_v >= 10:
@@ -202,10 +276,10 @@ def estimate_detector_sky_std_boxes(
                     box_stds.append(float(b_std))
                     box_counts.append(n_v)
                     box_records.append({
-                        "y0": int(y0),
-                        "y1": int(y1),
-                        "x0": int(x0),
-                        "x1": int(x1),
+                        "y0": int(y_off + ly0),
+                        "y1": int(y_off + ly1),
+                        "x0": int(x_off + lx0),
+                        "x1": int(x_off + lx1),
                         "mean": float(b_mean),
                         "std": float(b_std),
                         "n_valid": int(n_v),
