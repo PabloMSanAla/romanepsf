@@ -224,6 +224,60 @@ def test_load_l2_image_falls_back_to_asdf_open_on_taggeddict_schema_mismatch(mon
     _MAST_CLIENT_CACHE.clear()
 
 
+def test_open_roman_datamodel_handles_already_open_asdf_file_from_mast(monkeypatch):
+    """
+    On Roman Nexus, MastMissions.get_product(uri=...) can return an already-open
+    asdf.AsdfFile instance. Both fast_scan_asdf_footprint (prefer_asdf=True) and
+    load_l2_image (when rdm.open raises TaggedDict schema error) must wrap it
+    directly instead of passing the AsdfFile object back into asdf.open().
+    """
+    import asdf
+    from romanepsf.pipeline import fast_scan_asdf_footprint
+
+    _MAST_CLIENT_CACHE.clear()
+    rng = np.random.default_rng(7)
+
+    def make_real_asdf_file():
+        return asdf.AsdfFile(
+            {
+                "roman": {
+                    "data": rng.normal(1.0, 0.05, size=(4088, 4088)).astype(np.float32),
+                    "err": np.full((4088, 4088), 0.05, dtype=np.float32),
+                    "dq": np.zeros((4088, 4088), dtype=np.uint32),
+                    "meta": {
+                        "instrument": {"detector": "WFI01", "optical_element": "F129"},
+                        "photometry": {"conversion_megajanskys": 0.35, "pixel_area": 2.801e-13},
+                        "pointing": {"pa_aperture": 12.5},
+                        "wcsinfo": {"roll_ref": 12.5, "v3yangle": -60.0, "vparity": -1},
+                        "exposure": {"exposure_time": 120.0},
+                        "wcs": lambda x, y: (210.0 + x * 3e-5, 15.0 + y * 3e-5),
+                    },
+                }
+            }
+        )
+
+    fake_client = MagicMock()
+    fake_client.get_product.side_effect = lambda uri: make_real_asdf_file()
+    monkeypatch.setattr("romanepsf.loader.get_mast_missions_client", lambda token=None: fake_client)
+
+    # 1. Footprint scan path (prefer_asdf=True) must work directly on real AsdfFile
+    det, bounds = fast_scan_asdf_footprint(SAMPLE_URI_1, mast_token="tok_asdf")
+    assert det == "wfi01"
+    assert len(bounds) == 7
+    assert bounds[0] == pytest.approx(210.0 + 2044.0 * 3e-5)
+
+    # 2. Full load_l2_image fallback when rdm.open fails on wfi_image-2.2.0 TaggedDict
+    def failing_rdm_open(target):
+        raise TypeError("Unknown datamodel type: <class 'asdf.tagged.TaggedDict'>, please use asdf.open")
+
+    monkeypatch.setattr("roman_datamodels.open", failing_rdm_open)
+    l2 = load_l2_image(SAMPLE_URI_1, calibrate=True, mast_token="tok_asdf")
+    assert l2.detector == "WFI01"
+    assert l2.filter_name == "F129"
+    assert l2.data.shape == (4088, 4088)
+    _MAST_CLIENT_CACHE.clear()
+
+
 def test_expand_input_sources_supports_uri_list_and_strings(tmp_path: Path):
     # Direct single URI
     assert _expand_input_sources(SAMPLE_URI_1) == [SAMPLE_URI_1]

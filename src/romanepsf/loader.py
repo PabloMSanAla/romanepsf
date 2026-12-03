@@ -582,11 +582,30 @@ def _as_float(val: Any, default: Optional[float] = None) -> Optional[float]:
     return float(raw)
 
 
+def _is_open_asdf_file(obj: Any) -> bool:
+    """Return True if obj is already an open asdf.AsdfFile instance."""
+    try:
+        import asdf
+
+        if isinstance(obj, asdf.AsdfFile):
+            return True
+    except Exception:
+        pass
+    return hasattr(obj, "tree") and callable(getattr(obj, "close", None))
+
+
 def _open_via_asdf_fallback(target: Any) -> Any:
-    """Open a local ASDF path or stream with asdf.open and return (af_context, proxy)."""
+    """
+    Open a local ASDF path/stream with asdf.open — or wrap an already-open
+    asdf.AsdfFile (as returned by MastMissions.get_product on Roman Nexus) —
+    and return (af_context, proxy).
+    """
     import asdf
 
-    af = asdf.open(target)
+    if _is_open_asdf_file(target):
+        af = target
+    else:
+        af = asdf.open(target)
     root = af.tree.get("roman", af.tree) if isinstance(af.tree, dict) else af.tree
     return af, _AsdfTreeProxy(root)
 
@@ -642,17 +661,21 @@ def open_roman_datamodel(
             exc,
         )
 
-    # Rewind seekable stream (or re-request product if stream was consumed/closed) before asdf.open()
+    # Rewind seekable stream (or re-request product if stream/AsdfFile was consumed/closed)
     if use_uri and not isinstance(target, (str, Path)):
-        rewound = False
-        if hasattr(target, "seek") and not getattr(target, "closed", False):
-            try:
-                target.seek(0)
-                rewound = True
-            except Exception:
-                rewound = False
-        if not rewound and missions is not None:
-            target = missions.get_product(uri=uri_str)
+        if _is_open_asdf_file(target):
+            if getattr(target, "_closed", False) and missions is not None:
+                target = missions.get_product(uri=uri_str)
+        else:
+            rewound = False
+            if hasattr(target, "seek") and not getattr(target, "closed", False):
+                try:
+                    target.seek(0)
+                    rewound = True
+                except Exception:
+                    rewound = False
+            if not rewound and missions is not None:
+                target = missions.get_product(uri=uri_str)
 
     af, proxy = _open_via_asdf_fallback(target)
     try:
