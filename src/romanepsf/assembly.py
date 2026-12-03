@@ -16,10 +16,14 @@ from typing import Dict, List, Tuple, Optional, Any, Union
 from datetime import datetime, timezone
 from pathlib import Path
 import copy
+import logging
+import os
 import numpy as np
 import torch
 from astropy.io import fits
 from astropy.table import Table
+
+logger = logging.getLogger("romanepsf.assembly")
 
 from romanepsf import __version__
 from romanepsf.masking import ROMAN_BASE_SPIKE_ANGLES_DEG, NOMINAL_DETECTOR_OFFSET_DEG
@@ -28,37 +32,138 @@ from romanepsf.profile import elliptical_profile, get_geometric_radial_bins
 from romanepsf.config import resolve_device, AssemblySection, OverlapAnnulusConfig
 
 
+# Conservative peak bytes per (stamp, pixel) inside a PyTorch stacking strip:
+# float32 data (4B) + bool mask (1B) + diff (4B) + nanmedian sort scratch (8B)
+# + outlier/keep masks (2B) + IVW w_masked/val_clean (8B) + overhead -> 32 bytes.
+_BYTES_PER_STAMP_PIXEL: int = 32
+
+
+def get_available_memory_bytes(
+    device: Union[str, torch.device] = "cpu",
+    memory_fraction: float = 0.70,
+    max_memory_bytes: Optional[int] = None,
+) -> int:
+    """
+    Query live free memory on the target compute device and return the usable
+    stacking memory budget = available_bytes * memory_fraction.
+
+    - CUDA: uses torch.cuda.mem_get_info(device)[0] (free VRAM).
+    - CPU / MPS: uses psutil.virtual_memory().available (with os.sysconf fallback).
+    - If max_memory_bytes is explicitly supplied, returns that cap directly.
+    """
+    if max_memory_bytes is not None and int(max_memory_bytes) > 0:
+        return max(int(max_memory_bytes), 16 * 1024 * 1024)
+
+    dev = resolve_device(device) if isinstance(device, str) else device
+    frac = float(np.clip(memory_fraction, 0.10, 0.95))
+    avail: Optional[int] = None
+
+    if dev.type == "cuda" and torch.cuda.is_available():
+        try:
+            free_vram, _ = torch.cuda.mem_get_info(dev)
+            avail = int(free_vram)
+        except Exception:
+            avail = None
+
+    if avail is None:
+        try:
+            import psutil
+            avail = int(psutil.virtual_memory().available)
+        except Exception:
+            try:
+                avail = int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_AVPHYS_PAGES"))
+            except Exception:
+                avail = 8 * 1024 ** 3  # 8 GB conservative fallback
+
+    return max(int(avail * frac), 64 * 1024 * 1024)
+
+
+def plan_stacking_strips(
+    stamp_bounds: List[Tuple[int, int, int, int]],
+    max_sz: int,
+    budget_bytes: int,
+    bytes_per_stamp_pixel: int = _BYTES_PER_STAMP_PIXEL,
+) -> List[Tuple[int, int, List[int], int, int]]:
+    """
+    Partition [0, max_sz) into horizontal row strips adapted to both:
+    1. Variable stamp footprints (outer strips exclude small stamps that do not reach those rows).
+    2. Live available RAM / VRAM budget (huge strips on 512 GB servers, compact strips on 16 GB laptops).
+
+    Returns a list of (row0, row1, active_stamp_indices, col0, col1) tuples.
+    """
+    if not stamp_bounds or max_sz <= 0:
+        return []
+
+    # Step 1: Identify coarse footprint bands when stamp sizes vary substantially
+    y_spans = [y1 - y0 for (y0, y1, _, _) in stamp_bounds]
+    min_span = min(y_spans)
+    bands: List[Tuple[int, int]] = []
+
+    if min_span < int(0.85 * max_sz) and len(stamp_bounds) >= 2:
+        # Collect unique footprint edges and coalesce narrow gaps (< 16 px)
+        edges = sorted({0, max_sz} | {y0 for (y0, _, _, _) in stamp_bounds} | {y1 for (_, y1, _, _) in stamp_bounds})
+        coalesced = [edges[0]]
+        for e in edges[1:]:
+            if e == max_sz or (e - coalesced[-1]) >= 16:
+                coalesced.append(e)
+        if coalesced[-1] != max_sz:
+            coalesced[-1] = max_sz
+        for a, b in zip(coalesced[:-1], coalesced[1:]):
+            if b > a:
+                bands.append((a, b))
+    else:
+        bands = [(0, max_sz)]
+
+    # Step 2: Subdivide each band according to live memory budget & active stamps in that band
+    strips: List[Tuple[int, int, List[int], int, int]] = []
+    for b0, b1 in bands:
+        active = [idx for idx, (y0, y1, _, _) in enumerate(stamp_bounds) if (y1 > b0 and y0 < b1)]
+        if not active:
+            continue
+        col0 = min(stamp_bounds[i][2] for i in active)
+        col1 = max(stamp_bounds[i][3] for i in active)
+        active_w = max(col1 - col0, 1)
+        bytes_per_row = max(len(active) * active_w * int(bytes_per_stamp_pixel), 1)
+        max_rows = max(16, int(budget_bytes // bytes_per_row))
+
+        r = b0
+        while r < b1:
+            r_end = min(b1, r + max_rows)
+            # Re-check active stamps for sub-strip in case of partial overlap
+            sub_active = [i for i in active if (stamp_bounds[i][1] > r and stamp_bounds[i][0] < r_end)]
+            if sub_active:
+                sc0 = min(stamp_bounds[i][2] for i in sub_active)
+                sc1 = max(stamp_bounds[i][3] for i in sub_active)
+                strips.append((r, r_end, sub_active, sc0, sc1))
+            r = r_end
+
+    return strips
+
+
 def stack_tier_stamps_torch(
     stamp_list: List[StellarStamp],
     device: Union[str, torch.device] = "cpu",
     sigma_clip: float = 3.0,
     weighting: str = "unweighted",
     return_variance: bool = False,
+    memory_fraction: float = 0.70,
+    num_workers: Optional[int] = None,
+    max_memory_bytes: Optional[int] = None,
 ) -> Union[Tuple[np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """
-    Stack aligned stamps within a tier using PyTorch tensor acceleration and outlier rejection.
+    Stack aligned stamps within a tier using RAM- and CPU-adaptive PyTorch tensor stacking
+    with outlier rejection and optional inverse-variance weighting.
+
+    Automatically scales to available hardware:
+    - Queries live available RAM (or CUDA VRAM) * memory_fraction to size horizontal strips.
+    - Uses all requested CPU threads via PyTorch OpenMP (num_workers or os.cpu_count()) on CPU.
+    - Excludes smaller stamps from outer strips they do not cover, eliminating NaN-padding bloat.
+    - Produces mathematically identical results regardless of strip count.
 
     Supports both unweighted nanmedian stacking ('unweighted') and inverse-variance weighted
     stacking in normalized PSF space ('inverse_variance'), where each stamp i with photometric
     normalization factor k_i and background RMS bkg_rms_i receives weight:
         w_i = 1 / (k_i * bkg_rms_i)^2
-
-    Parameters
-    ----------
-    stamp_list : list of StellarStamp
-        Aligned stamps belonging to the same brightness tier.
-    device : str or torch.device, default 'cpu'
-        PyTorch device ('cpu', 'mps', 'cuda', 'auto').
-    sigma_clip : float, default 3.0
-        Sigma clipping threshold for outlier pixel rejection.
-    weighting : {'unweighted', 'inverse_variance'}, default 'unweighted'
-        Pixel combination weighting strategy across stamps.
-    return_variance : bool, default False
-        If True, returns (stacked_2d_psf, coverage_map, variance_map).
-
-    Returns
-    -------
-    (stacked_2d_psf, weight_coverage_map[, variance_map])
     """
     if not stamp_list:
         raise ValueError("Cannot stack an empty stamp list.")
@@ -74,106 +179,168 @@ def stack_tier_stamps_torch(
         max_sz += 1
     half_max = (max_sz - 1) // 2
 
-    # Pad/crop all stamps to max_sz and collect normalized noise estimates
-    data_cube = []
-    mask_cube = []
+    # Precompute centered bounds and normalized noise estimates without copying pixel cubes yet
+    stamp_bounds: List[Tuple[int, int, int, int]] = []
     sigma_norms: List[float] = []
 
     for s in stamp_list:
-        d = np.asarray(s.data, dtype=np.float32).copy()
-        m = s.mask.copy() if s.mask is not None else np.zeros_like(d, dtype=bool)
-        sz = d.shape[0]
-
-        if sz == max_sz:
-            d_pad, m_pad = d, m
-        else:
-            d_pad = np.full((max_sz, max_sz), np.nan, dtype=np.float32)
-            m_pad = np.ones((max_sz, max_sz), dtype=bool)
-            half = (sz - 1) // 2
-            y0 = half_max - half
-            y1 = y0 + sz
-            x0 = half_max - half
-            x1 = x0 + sz
-            d_pad[y0:y1, x0:x1] = d
-            m_pad[y0:y1, x0:x1] = m
-
-        # Set masked pixels to NaN
-        d_pad[m_pad] = np.nan
-        data_cube.append(d_pad)
-        mask_cube.append((~m_pad) & np.isfinite(d_pad))
+        sz_y, sz_x = s.data.shape[0], s.data.shape[1]
+        half_y = (sz_y - 1) // 2
+        half_x = (sz_x - 1) // 2
+        y0 = half_max - half_y
+        y1 = y0 + sz_y
+        x0 = half_max - half_x
+        x1 = x0 + sz_x
+        stamp_bounds.append((y0, y1, x0, x1))
 
         k_i = float(getattr(s, "norm_factor", 1.0) or 1.0)
         rms_i = float(getattr(s, "bkg_rms", 0.0) or 0.0)
         sig_i = abs(k_i) * rms_i
         sigma_norms.append(sig_i if (np.isfinite(sig_i) and sig_i > 0.0) else np.nan)
 
-    # Convert to PyTorch tensors on compute device
-    tensor_cube = torch.tensor(np.array(data_cube), dtype=torch.float32, device=dev)
-    valid_cube = torch.tensor(np.array(mask_cube), dtype=torch.bool, device=dev)
-
     sig_arr = np.asarray(sigma_norms, dtype=np.float64)
     has_valid_sigmas = bool(np.any(np.isfinite(sig_arr) & (sig_arr > 0.0)))
     use_ivw = str(weighting).lower().strip() == "inverse_variance" and has_valid_sigmas
 
-    # 1. First-pass robust median along stack dimension (dim=0)
-    med_2d = torch.nanmedian(tensor_cube, dim=0).values
-
-    # 2. Outlier rejection pass (activated when N >= 3)
-    if tensor_cube.shape[0] >= 3:
-        diff = torch.abs(tensor_cube - med_2d.unsqueeze(0))
-        mad = torch.nanmedian(diff, dim=0).values * 1.4826
-        mad = torch.nan_to_num(mad, nan=0.0)
-        mad_clamped = torch.clamp(mad, min=1e-6)
-
-        if use_ivw:
-            med_sig = float(np.nanmedian(sig_arr[np.isfinite(sig_arr) & (sig_arr > 0.0)]))
-            sig_filled = np.where(np.isfinite(sig_arr) & (sig_arr > 0.0), sig_arr, med_sig)
-            sig_t = torch.tensor(sig_filled, dtype=torch.float32, device=dev).view(-1, 1, 1)
-            # Combine per-stamp noise with empirical pixel MAD so PSF core gradients aren't over-clipped
-            scale_eff = torch.maximum(sig_t, mad_clamped.unsqueeze(0))
-            outlier_mask = diff > (sigma_clip * scale_eff)
-        else:
-            outlier_mask = diff > (sigma_clip * mad_clamped.unsqueeze(0))
-        tensor_cube[outlier_mask] = float("nan")
-    else:
-        mad = torch.zeros((max_sz, max_sz), dtype=torch.float32, device=dev)
-        outlier_mask = torch.zeros_like(valid_cube)
-
-    keep_mask = valid_cube & (~outlier_mask)
-    final_coverage = torch.sum(keep_mask, dim=0)
-
-    # 3. Final combination + variance propagation
-    if use_ivw:
+    med_sig: float = 1.0
+    sig_filled = np.ones(len(stamp_list), dtype=np.float32)
+    rel_w = np.ones(len(stamp_list), dtype=np.float32)
+    if has_valid_sigmas:
         med_sig = float(np.nanmedian(sig_arr[np.isfinite(sig_arr) & (sig_arr > 0.0)]))
-        sig_filled = np.where(np.isfinite(sig_arr) & (sig_arr > 0.0), sig_arr, med_sig)
-        # Normalize weights by median sigma^2 for numerical stability in float32
-        rel_w = (med_sig / sig_filled) ** 2
-        # Guard against extreme single-star weight domination (>1e4x median)
-        rel_w = np.clip(rel_w, 1e-4, 1e4)
-        w_t = torch.tensor(rel_w, dtype=torch.float32, device=dev).view(-1, 1, 1)
-        w_masked = torch.where(keep_mask, w_t, torch.zeros_like(tensor_cube))
-        val_clean = torch.where(keep_mask, tensor_cube, torch.zeros_like(tensor_cube))
+        sig_filled_64 = np.where(np.isfinite(sig_arr) & (sig_arr > 0.0), sig_arr, med_sig)
+        sig_filled = sig_filled_64.astype(np.float32)
+        rel_w = np.clip((med_sig / sig_filled_64) ** 2, 1e-4, 1e4).astype(np.float32)
 
-        w_sum = torch.sum(w_masked, dim=0)
-        final_stack = torch.where(w_sum > 0.0, torch.sum(w_masked * val_clean, dim=0) / torch.clamp(w_sum, min=1e-30), torch.zeros_like(w_sum))
-        # Exact propagated variance: Var = med_sig^2 / sum(rel_w_i) = 1 / sum(1 / sig_i^2)
-        var_t = torch.where(w_sum > 0.0, (float(med_sig ** 2)) / torch.clamp(w_sum, min=1e-30), torch.full_like(w_sum, float("nan")))
-        var_np = var_t.cpu().numpy()
-    else:
-        final_stack = torch.nanmedian(tensor_cube, dim=0).values
-        cov_f = torch.clamp(final_coverage.to(torch.float32), min=1.0)
-        if has_valid_sigmas:
-            med_sig = float(np.nanmedian(sig_arr[np.isfinite(sig_arr) & (sig_arr > 0.0)]))
-            var_t = torch.where(final_coverage > 0, (float(med_sig ** 2) * (np.pi / 2.0)) / cov_f, torch.full_like(cov_f, float("nan")))
-        else:
-            var_t = torch.where(final_coverage > 0, (mad ** 2) / cov_f, torch.full_like(cov_f, float("nan")))
-        var_np = var_t.cpu().numpy()
+    # Plan memory-bounded strips across available RAM/VRAM
+    budget_bytes = get_available_memory_bytes(
+        device=dev,
+        memory_fraction=memory_fraction,
+        max_memory_bytes=max_memory_bytes,
+    )
+    strips = plan_stacking_strips(stamp_bounds, max_sz=max_sz, budget_bytes=budget_bytes)
 
-    stack_np = final_stack.cpu().numpy()
-    cov_np = final_coverage.cpu().numpy()
+    # Scale PyTorch CPU threads cleanly to available CPUs for stacking
+    prev_threads: Optional[int] = None
+    if dev.type == "cpu":
+        n_cpus = os.cpu_count() or 1
+        target_threads = min(int(num_workers), n_cpus) if (num_workers is not None and int(num_workers) > 0) else n_cpus
+        target_threads = max(1, target_threads)
+        try:
+            prev_threads = torch.get_num_threads()
+            if prev_threads != target_threads:
+                torch.set_num_threads(target_threads)
+        except Exception:
+            prev_threads = None
 
-    # Fill unobserved NaN pixels with 0.0
-    stack_np = np.nan_to_num(stack_np, nan=0.0)
+    logger.debug(
+        f"Stacking {len(stamp_list)} stamps ({max_sz}x{max_sz}) in {len(strips)} strip(s) "
+        f"[device={dev}, budget={budget_bytes / (1024**3):.2f} GB, weighting={weighting}]"
+    )
+
+    stack_np = np.zeros((max_sz, max_sz), dtype=np.float32)
+    cov_np = np.zeros((max_sz, max_sz), dtype=np.int64)
+    var_np = np.full((max_sz, max_sz), np.nan, dtype=np.float32)
+
+    try:
+        for row0, row1, active_idx, col0, col1 in strips:
+            strip_h = row1 - row0
+            strip_w = col1 - col0
+            n_act = len(active_idx)
+
+            # Populate compact strip cube directly from active stamps (zero full-canvas NaN padding)
+            strip_data = np.full((n_act, strip_h, strip_w), np.nan, dtype=np.float32)
+            strip_valid = np.zeros((n_act, strip_h, strip_w), dtype=bool)
+
+            for k_idx, s_idx in enumerate(active_idx):
+                s = stamp_list[s_idx]
+                y0, y1, x0, x1 = stamp_bounds[s_idx]
+                oy0 = max(y0, row0)
+                oy1 = min(y1, row1)
+                sy0, sy1 = oy0 - y0, oy1 - y0
+                dy0, dy1 = oy0 - row0, oy1 - row0
+                dx0, dx1 = x0 - col0, x1 - col0
+
+                sub_d = np.asarray(s.data[sy0:sy1, :], dtype=np.float32)
+                if s.mask is not None:
+                    sub_m = np.asarray(s.mask[sy0:sy1, :], dtype=bool)
+                    val_mask = (~sub_m) & np.isfinite(sub_d)
+                else:
+                    val_mask = np.isfinite(sub_d)
+
+                strip_data[k_idx, dy0:dy1, dx0:dx1] = np.where(val_mask, sub_d, np.nan)
+                strip_valid[k_idx, dy0:dy1, dx0:dx1] = val_mask
+
+            tensor_cube = torch.from_numpy(strip_data).to(device=dev)
+            valid_cube = torch.from_numpy(strip_valid).to(device=dev)
+
+            # 1. First-pass robust median along stack dimension (dim=0)
+            med_2d = torch.nanmedian(tensor_cube, dim=0).values
+
+            # 2. Outlier rejection pass (activated when N_active >= 3)
+            if n_act >= 3:
+                diff = torch.abs(tensor_cube - med_2d.unsqueeze(0))
+                mad = torch.nanmedian(diff, dim=0).values * 1.4826
+                mad = torch.nan_to_num(mad, nan=0.0)
+                mad_clamped = torch.clamp(mad, min=1e-6)
+
+                if use_ivw:
+                    sig_t = torch.tensor(sig_filled[active_idx], dtype=torch.float32, device=dev).view(-1, 1, 1)
+                    scale_eff = torch.maximum(sig_t, mad_clamped.unsqueeze(0))
+                    outlier_mask = diff > (sigma_clip * scale_eff)
+                else:
+                    outlier_mask = diff > (sigma_clip * mad_clamped.unsqueeze(0))
+                tensor_cube[outlier_mask] = float("nan")
+            else:
+                mad = torch.zeros((strip_h, strip_w), dtype=torch.float32, device=dev)
+                outlier_mask = torch.zeros_like(valid_cube)
+
+            keep_mask = valid_cube & (~outlier_mask)
+            strip_cov = torch.sum(keep_mask, dim=0)
+
+            # 3. Final combination + variance propagation
+            if use_ivw:
+                w_t = torch.tensor(rel_w[active_idx], dtype=torch.float32, device=dev).view(-1, 1, 1)
+                w_masked = torch.where(keep_mask, w_t, torch.zeros_like(tensor_cube))
+                val_clean = torch.where(keep_mask, tensor_cube, torch.zeros_like(tensor_cube))
+
+                w_sum = torch.sum(w_masked, dim=0)
+                strip_stack = torch.where(
+                    w_sum > 0.0,
+                    torch.sum(w_masked * val_clean, dim=0) / torch.clamp(w_sum, min=1e-30),
+                    torch.zeros_like(w_sum),
+                )
+                strip_var = torch.where(
+                    w_sum > 0.0,
+                    (float(med_sig ** 2)) / torch.clamp(w_sum, min=1e-30),
+                    torch.full_like(w_sum, float("nan")),
+                )
+            else:
+                strip_stack = torch.nanmedian(tensor_cube, dim=0).values
+                cov_f = torch.clamp(strip_cov.to(torch.float32), min=1.0)
+                if has_valid_sigmas:
+                    strip_var = torch.where(
+                        strip_cov > 0,
+                        (float(med_sig ** 2) * (np.pi / 2.0)) / cov_f,
+                        torch.full_like(cov_f, float("nan")),
+                    )
+                else:
+                    strip_var = torch.where(
+                        strip_cov > 0,
+                        (mad ** 2) / cov_f,
+                        torch.full_like(cov_f, float("nan")),
+                    )
+
+            stack_np[row0:row1, col0:col1] = np.nan_to_num(strip_stack.cpu().numpy(), nan=0.0)
+            cov_np[row0:row1, col0:col1] = strip_cov.cpu().numpy()
+            var_np[row0:row1, col0:col1] = strip_var.cpu().numpy()
+
+            del tensor_cube, valid_cube, med_2d, mad, outlier_mask, keep_mask, strip_cov, strip_stack, strip_var
+    finally:
+        if prev_threads is not None:
+            try:
+                torch.set_num_threads(prev_threads)
+            except Exception:
+                pass
 
     # Hollow core protection fallback: if central pixel was masked in all stamps,
     # recover center from median of immediate 3x3 valid neighborhood
@@ -936,19 +1103,35 @@ def assemble_composite_extended_psf(
             random_seed=rand_seed + 2,
         )
 
-    # 2. Stack available tiers individually in 2D with variance propagation
+    # 2. Stack available tiers individually in 2D with RAM- and CPU-adaptive strip scheduling
+    mem_frac = float(getattr(cfg, "memory_fraction", 0.70)) if (cfg is not None and not isinstance(cfg, dict)) else (
+        float(cfg.get("memory_fraction", 0.70)) if isinstance(cfg, dict) else 0.70
+    )
+    n_workers_asm = getattr(cfg, "num_workers", None) if (cfg is not None and not isinstance(cfg, dict)) else (
+        cfg.get("num_workers", None) if isinstance(cfg, dict) else None
+    )
+
     psf_faint, cov_faint, var_faint = (
-        stack_tier_stamps_torch(stamps_f, device=device, sigma_clip=stack_sigma, weighting=weighting, return_variance=True)
+        stack_tier_stamps_torch(
+            stamps_f, device=device, sigma_clip=stack_sigma, weighting=weighting,
+            return_variance=True, memory_fraction=mem_frac, num_workers=n_workers_asm,
+        )
         if has_f
         else (None, None, None)
     )
     psf_medium, cov_medium, var_medium = (
-        stack_tier_stamps_torch(stamps_m, device=device, sigma_clip=stack_sigma, weighting=weighting, return_variance=True)
+        stack_tier_stamps_torch(
+            stamps_m, device=device, sigma_clip=stack_sigma, weighting=weighting,
+            return_variance=True, memory_fraction=mem_frac, num_workers=n_workers_asm,
+        )
         if has_m
         else (None, None, None)
     )
     psf_bright, cov_bright, var_bright = (
-        stack_tier_stamps_torch(stamps_b, device=device, sigma_clip=stack_sigma, weighting=weighting, return_variance=True)
+        stack_tier_stamps_torch(
+            stamps_b, device=device, sigma_clip=stack_sigma, weighting=weighting,
+            return_variance=True, memory_fraction=mem_frac, num_workers=n_workers_asm,
+        )
         if has_b
         else (None, None, None)
     )

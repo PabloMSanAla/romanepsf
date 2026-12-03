@@ -434,6 +434,8 @@ class AssemblySection:
     faint_size: int = 81
     medium_size: int = 201
     bright_max: int = 1001
+    memory_fraction: float = 0.70
+    num_workers: Optional[int] = None
 
     def __post_init__(self):
         if self.norm_depth is not None:
@@ -546,6 +548,9 @@ class PipelineConfig:
                 self.assembly.faint_size = getattr(sizes, "faint", self.assembly.faint_size)
                 self.assembly.medium_size = getattr(sizes, "medium", self.assembly.medium_size)
                 self.assembly.bright_max = getattr(sizes, "bright_max", self.assembly.bright_max)
+        if hasattr(self, "environment") and hasattr(self, "assembly"):
+            self.assembly.memory_fraction = float(getattr(self.environment, "memory_fraction", 0.70))
+            self.assembly.num_workers = int(getattr(self.environment, "num_workers", 4))
 
     def validate(self) -> None:
         """Validate logical relationships and parameter constraints."""

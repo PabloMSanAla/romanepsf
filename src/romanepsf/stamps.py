@@ -153,6 +153,48 @@ def get_adaptive_stamp_size(
     return sz
 
 
+def get_science_stamp_size(
+    mag: float,
+    tier: str,
+    blend_depth: Tuple[float, float] = (24.0, 25.0),
+    pixel_scale: float = 0.11,
+    faint_size: int = 81,
+    medium_size: int = 201,
+    max_size: int = 1001,
+    margin_factor: float = 1.5,
+) -> int:
+    """
+    Calculate the tight odd-integer science stamp size retained after local sky subtraction.
+
+    Faint and Medium stars only contribute signal out to ~blend_depth (e.g. 25 mag/arcsec^2),
+    so cropping them down after measuring the 29-31 mag/arcsec^2 sky annulus reduces pooled
+    memory and downstream masking cost by 10-25x without losing science signal.
+    Bright stars retain their full extended wing footprint.
+    """
+    t = str(tier).lower().strip()
+    if t == "bright":
+        return get_adaptive_stamp_size(
+            mag=mag, tier="bright", max_size=max_size, pixel_scale=pixel_scale,
+            faint_size=faint_size, medium_size=medium_size,
+        )
+
+    outer_blend = float(max(blend_depth[0], blend_depth[1]))
+    r_blend_px = float(get_psf_extension_moffat(mag, depth=outer_blend)) / float(pixel_scale)
+    raw_sz = int(np.ceil(2.0 * margin_factor * r_blend_px)) + 1
+
+    if t == "faint":
+        faint_cap = min(max(medium_size, 251), 301)
+        sz = min(max(raw_sz, faint_size), faint_cap)
+    else:  # medium
+        med_min = min(medium_size, 151)
+        med_cap = min(max(medium_size, 401), max_size)
+        sz = min(max(raw_sz, med_min), med_cap)
+
+    if sz % 2 == 0:
+        sz += 1
+    return sz
+
+
 def extract_cutout(
     image: np.ndarray,
     center: Tuple[float, float],
@@ -615,9 +657,11 @@ def process_star_stamps(
             else:
                 xg_det, yg_det = cx, cy
 
-            # 1. Determine adaptive size
+            # 1. Determine wide sky extraction size (covers 29-31 mag/arcsec^2 sky annulus)
+            # and tight post-sky science retention size (covers 1.5x blend_depth for Faint/Medium)
             bkg_outer = float(max(bkg_depth)) if isinstance(bkg_depth, (list, tuple)) and len(bkg_depth) >= 2 else 31.0
-            sz = get_adaptive_stamp_size(
+            eff_blend_depth_early = tuple(blend_depth) if blend_depth is not None else (24.0, 25.0)
+            extract_sz = get_adaptive_stamp_size(
                 mag=mag,
                 tier=tier,
                 max_size=max_bright_size,
@@ -627,8 +671,22 @@ def process_star_stamps(
                 adaptive_all_tiers=adaptive_mode,
                 bkg_outer_depth=bkg_outer,
             )
+            if adaptive_mode and tier in ("faint", "medium"):
+                keep_sz = get_science_stamp_size(
+                    mag=mag,
+                    tier=tier,
+                    blend_depth=eff_blend_depth_early,
+                    pixel_scale=pixel_scale,
+                    faint_size=faint_size,
+                    medium_size=medium_size,
+                    max_size=max_bright_size,
+                )
+                sz = max(extract_sz, keep_sz)
+            else:
+                keep_sz = extract_sz
+                sz = extract_sz
 
-            # 2. Extract raw cutouts
+            # 2. Extract raw cutouts (wide enough for local sky annulus)
             raw_cutout, (ix, iy) = extract_cutout(l2_data.data, (cx, cy), sz, fill_value=np.nan)
             raw_hard_dq, _ = extract_cutout(dq_hard_bad.astype(np.uint8), (cx, cy), sz, fill_value=1)
             raw_sat_dq, _ = extract_cutout(dq_saturated.astype(np.uint8), (cx, cy), sz, fill_value=1)
@@ -654,7 +712,7 @@ def process_star_stamps(
 
             dq_mask_bool |= sat_bool
 
-            # 4. Background estimation & subtraction (Annular aperture at 27-28 mag depth)
+            # 4. Background estimation & subtraction on the wide 29-31 mag cutout
             if subtract_background:
                 bkg_val, bkg_rms = estimate_stamp_background(
                     raw_cutout,
@@ -671,6 +729,19 @@ def process_star_stamps(
             else:
                 bkg_val, bkg_rms = 0.0, 1.0
                 flux_cutout = raw_cutout.copy()
+
+            # 4.5. Crop Faint/Medium stamps tight around science blend footprint after sky subtraction
+            # (keeps wide 29-31 sky measurement while shrinking stored RAM & masking CPU by 10-25x)
+            if adaptive_mode and tier in ("faint", "medium") and keep_sz < sz:
+                pad = (sz - keep_sz) // 2
+                sl = slice(pad, pad + keep_sz)
+                raw_cutout = raw_cutout[sl, sl].copy()
+                flux_cutout = flux_cutout[sl, sl].copy()
+                dq_mask_bool = dq_mask_bool[sl, sl].copy()
+                if raw_vp is not None:
+                    raw_vp = raw_vp[sl, sl].copy()
+                sz = keep_sz
+                half = (sz - 1) // 2
 
             sky_std_scalar = bkg_rms
 
@@ -858,6 +929,7 @@ __all__ = [
     "StampData",
     "measure_stamp_blend_snr",
     "get_adaptive_stamp_size",
+    "get_science_stamp_size",
     "extract_cutout",
     "estimate_stamp_background",
     "subtract_stamp_background",

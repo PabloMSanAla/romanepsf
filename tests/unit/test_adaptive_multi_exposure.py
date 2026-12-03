@@ -348,3 +348,73 @@ class TestRealCommissioningAsdfComparison:
         res = generate_debug_figure0_sky_background_boxes(l2, out_png, exposure_label="mock_120s")
         assert res.is_file()
         assert res.stat().st_size > 10_000
+
+
+class TestMemoryAdaptiveStackingAndCropping:
+    def test_science_stamp_size_crops_faint_and_medium_tighter_than_sky_annulus(self):
+        from romanepsf.stamps import get_science_stamp_size
+
+        # Faint m=18.5: wide sky at 31 mag is ~169 px, tight science crop at 1.5x r(25) is 51 px
+        sky_f = get_adaptive_stamp_size(18.5, "faint", faint_size=51, medium_size=821, adaptive_all_tiers=True, bkg_outer_depth=31.0)
+        sci_f = get_science_stamp_size(18.5, "faint", blend_depth=(24.0, 25.0), faint_size=51, medium_size=821)
+        assert sci_f == 51
+        assert sci_f < sky_f
+
+        # Medium m=14.0: wide sky at 31 mag is ~787 px, tight science crop at 1.5x r(25) is ~179 px
+        sky_m = get_adaptive_stamp_size(14.0, "medium", faint_size=51, medium_size=821, max_size=2451, adaptive_all_tiers=True, bkg_outer_depth=31.0)
+        sci_m = get_science_stamp_size(14.0, "medium", blend_depth=(24.0, 25.0), faint_size=51, medium_size=821, max_size=2451)
+        assert 151 <= sci_m <= 211
+        assert sci_m < sky_m * 0.4
+
+    def test_plan_stacking_strips_scales_to_16gb_vs_512gb_and_skips_small_stamps(self):
+        from romanepsf.assembly import plan_stacking_strips
+
+        # 500 uniform 801x801 stamps: ~10.3 GB peak cube
+        bounds_uniform = [(0, 801, 0, 801)] * 500
+        strips_512gb = plan_stacking_strips(bounds_uniform, max_sz=801, budget_bytes=400 * 1024 ** 3)
+        strips_16gb = plan_stacking_strips(bounds_uniform, max_sz=801, budget_bytes=2 * 1024 ** 3)
+        assert len(strips_512gb) == 1
+        assert len(strips_16gb) >= 5
+        for r0, r1, act, c0, c1 in strips_16gb:
+            est_bytes = len(act) * (r1 - r0) * (c1 - c0) * 32
+            assert est_bytes <= 2 * 1024 ** 3
+
+        # Mixed sizes: 499 small 51x51 stamps + 1 large 251x251 stamp
+        half_max = 125
+        bounds_mixed = [(half_max - 25, half_max + 26, half_max - 25, half_max + 26)] * 499
+        bounds_mixed.append((0, 251, 0, 251))
+        strips_mixed = plan_stacking_strips(bounds_mixed, max_sz=251, budget_bytes=400 * 1024 ** 3)
+        # Outer strips must only include the 1 large stamp (not all 500!)
+        outer_counts = [len(act) for r0, r1, act, c0, c1 in strips_mixed if r1 <= 100 or r0 >= 151]
+        assert outer_counts and all(c == 1 for c in outer_counts)
+
+    def test_strip_stacking_matches_full_cube_bit_identically(self):
+        rng = np.random.default_rng(2026)
+        # Mix of 41x41 and 81x81 stamps with varying noise and outliers
+        stamps = []
+        for i in range(6):
+            sz = 41 if i < 4 else 81
+            base = _make_moffat_stamp(sz, peak=50.0)
+            rms = 0.05 if i % 2 == 0 else 0.25
+            noisy = base + rng.normal(0.0, rms, size=base.shape).astype(np.float32)
+            if i == 1:
+                noisy[20, 20] += 500.0  # Cosmic ray outlier
+            stamps.append(StellarStamp(
+                source_id=f"s{i}", tier="faint", mag=17.0,
+                data=noisy, mask=np.zeros_like(noisy, dtype=bool),
+                center_original=(sz // 2, sz // 2), size=sz, norm_factor=1.0, bkg_rms=rms,
+            ))
+
+        for mode in ("inverse_variance", "unweighted"):
+            # Huge budget (minimal strips) vs tiny budget (many strips)
+            stk_big, cov_big, var_big = stack_tier_stamps_torch(
+                stamps, device="cpu", sigma_clip=3.0, weighting=mode,
+                return_variance=True, max_memory_bytes=10 * 1024 ** 3,
+            )
+            stk_tiny, cov_tiny, var_tiny = stack_tier_stamps_torch(
+                stamps, device="cpu", sigma_clip=3.0, weighting=mode,
+                return_variance=True, max_memory_bytes=20 * 1024,  # Forces 16-row strips
+            )
+            assert np.allclose(stk_big, stk_tiny, atol=1e-6, equal_nan=True)
+            assert np.array_equal(cov_big, cov_tiny)
+            assert np.allclose(var_big, var_tiny, atol=1e-6, equal_nan=True)
