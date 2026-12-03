@@ -51,7 +51,14 @@ warnings.filterwarnings("ignore", message=r".*AsdfPackageVersionWarning.*")
 
 from romanepsf import __version__
 from romanepsf.config import PipelineConfig, Config, load_config, resolve_device
-from romanepsf.loader import load_l2_image, RomanL2Data
+from romanepsf.loader import (
+    load_l2_image,
+    RomanL2Data,
+    is_mast_uri,
+    get_source_name,
+    get_source_stem,
+    open_roman_datamodel,
+)
 from romanepsf.gaia_spatial import GaiaSpatialManager
 from romanepsf.catalog import (
     sanitize_source_catalog,
@@ -61,6 +68,7 @@ from romanepsf.catalog import (
     refine_stellar_centroids,
     filter_isolated_stars,
     assign_stellar_tiers,
+    assign_stellar_tiers_adaptive,
 )
 from romanepsf.stamps import process_star_stamps, StellarStamp
 from romanepsf.assembly import (
@@ -68,7 +76,10 @@ from romanepsf.assembly import (
     serialize_composite_epsf_fits,
 )
 from romanepsf.plot_utils import save_radial_profiles_data, generate_diagnostic_plots
-from romanepsf.debug_plots import generate_all_debug_plots
+from romanepsf.debug_plots import (
+    generate_all_debug_plots,
+    generate_debug_figure0_sky_background_boxes,
+)
 
 logger = logging.getLogger("romanepsf.pipeline")
 
@@ -211,6 +222,149 @@ def discover_detectors(
     return {d: det_map[d] for d in sorted_keys if d in req_set}
 
 
+def _classify_exposure_stars(
+    isolated_df: pd.DataFrame,
+    l2_data: RomanL2Data,
+    cfg: Config,
+) -> Tuple[pd.DataFrame, Dict[str, Any], bool, Tuple[float, float], Optional[float]]:
+    """
+    Dispatch per-exposure star classification to adaptive (DQ + SNR) or legacy magnitude mode.
+
+    Returns
+    -------
+    (tiered_df, tier_info, is_adaptive, blend_depth, min_snr)
+    """
+    tier_mode = str(getattr(cfg.tiers, "mode", "adaptive")).lower().strip()
+    norm_depth = tuple(getattr(cfg.assembly, "norm_depth", (20.0, 22.0)) or (20.0, 22.0))
+    blend_depth = tuple(getattr(cfg.assembly, "blend_depth", (24.0, 25.0)) or (24.0, 25.0))
+    min_snr = float(getattr(cfg.tiers, "min_snr", 5.0))
+    core_sat_r = float(getattr(cfg.tiers, "core_saturation_radius_px", 3.0))
+
+    if tier_mode == "adaptive":
+        tiered_df, tier_info = assign_stellar_tiers_adaptive(
+            df=isolated_df,
+            l2_data=l2_data,
+            norm_depth=norm_depth,
+            blend_depth=blend_depth,
+            min_snr=min_snr,
+            core_saturation_radius_px=core_sat_r,
+            mag_col=cfg.catalog.mag_col,
+        )
+        m_sat_str = f"{tier_info['m_sat_est']:.2f}" if tier_info.get("m_sat_est") is not None else "N/A"
+        m_br_str = f"{tier_info['m_bright_limit']:.2f}" if tier_info.get("m_bright_limit") is not None else "N/A"
+        logger.info(
+            f"[{l2_data.detector}] Adaptive tiers (t_exp={tier_info['exposure_time']:.1f}s, "
+            f"mu_1sig={tier_info['mu_1sigma']:.2f}, m_sat~{m_sat_str}, "
+            f"m_bright<{m_br_str}): "
+            f"B={tier_info['counts']['bright']}, M={tier_info['counts']['medium']}, "
+            f"F={tier_info['counts']['faint']}, Rej={tier_info['counts']['reject']}"
+        )
+        return tiered_df, tier_info, True, blend_depth, min_snr
+
+    tiered_df = assign_stellar_tiers(
+        df=isolated_df,
+        bright_limit=cfg.tiers.bright_limit,
+        faint_limit=cfg.tiers.faint_limit,
+        mag_col=cfg.catalog.mag_col,
+    )
+    tier_info = {
+        "exposure_time": float(getattr(l2_data, "exposure_time", 294.10974)),
+        "sky_std_val": getattr(l2_data, "sky_std_val", None),
+        "sky_box_std": getattr(l2_data, "sky_box_std", None),
+        "mu_1sigma": getattr(l2_data, "mu_1sigma", None),
+        "m_sat_est": cfg.tiers.faint_limit,
+        "m_bright_limit": cfg.tiers.bright_limit,
+    }
+    return tiered_df, tier_info, False, blend_depth, None
+
+
+def _maybe_save_sky_box_debug_plot(
+    l2_data: RomanL2Data,
+    asdf_path: Union[str, Path],
+    output_dir: Path,
+    is_debug: bool,
+) -> Optional[Path]:
+    """Generate Debug Figure 0 (morphological sky mask + 20 100x100 sky boxes) when debug mode is active."""
+    if not is_debug:
+        return None
+    try:
+        debug_dir = Path(output_dir) / "debug"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        det_str = str(getattr(l2_data, "detector", "wfi")).lower()
+        stem = get_source_stem(asdf_path)
+        out_path = debug_dir / f"debug_0_sky_boxes_{det_str}_{stem}.png"
+        return generate_debug_figure0_sky_background_boxes(
+            l2_data=l2_data,
+            output_path=out_path,
+            exposure_label=stem,
+        )
+    except Exception as exc:
+        logger.warning(f"Sky-box debug figure generation failed for {get_source_name(asdf_path)}: {exc}")
+        return None
+
+
+def _expand_input_sources(
+    files: Union[Sequence[Union[str, Path]], str, Path],
+    treat_as_uri: bool = False,
+) -> List[str]:
+    """
+    Expand input specification into a flat list of source strings (local ASDF paths or MAST/Nexus URIs).
+
+    Supports:
+    - Single MAST/Nexus URI string (e.g. 'r01060.../r01060..._cal.asdf')
+    - Sequence/list of local ASDF paths and/or MAST/Nexus URI strings
+    - Path to a text/list/csv file containing local paths or URIs (one per line, '#' comments ignored)
+    - Single local ASDF file or local directory containing *_cal.asdf / *.asdf files
+    """
+    sources: List[str] = []
+
+    def _add_entry(entry: Union[str, Path], base_dir: Optional[Path] = None) -> None:
+        s = str(entry).strip()
+        if not s or s.startswith("#"):
+            return
+        if treat_as_uri or is_mast_uri(s):
+            sources.append(s)
+            return
+        p_cand = Path(s)
+        if p_cand.is_file():
+            sources.append(str(p_cand))
+        elif base_dir is not None and (base_dir / s).is_file():
+            sources.append(str(base_dir / s))
+
+    if isinstance(files, (str, Path)):
+        s_in = str(files).strip()
+        if treat_as_uri or is_mast_uri(s_in):
+            sources.append(s_in)
+            return sources
+        p_files = Path(s_in)
+        if p_files.is_file() and p_files.suffix.lower() in [".txt", ".lst", ".list", ".csv"]:
+            with open(p_files, "r", encoding="utf-8") as f_obj:
+                for line in f_obj:
+                    _add_entry(line, base_dir=p_files.parent)
+        elif p_files.is_file():
+            sources.append(str(p_files))
+        elif p_files.is_dir():
+            matched = sorted(p_files.glob("*_cal.asdf"))
+            if not matched:
+                matched = sorted(p_files.glob("*.asdf"))
+            sources.extend(str(p) for p in matched)
+        else:
+            raise FileNotFoundError(f"Specified input path does not exist: {p_files}")
+    else:
+        for item in files:
+            _add_entry(item)
+
+    return sources
+
+
+def _stamp_quality_score(s: StellarStamp) -> float:
+    """Rank stamps for reservoir pruning: prefer empirical blend_depth SNR, fallback to peak SNR."""
+    snr_b = float(getattr(s, "snr_blend", 0.0) or 0.0)
+    if snr_b > 0.0 and np.isfinite(snr_b):
+        return snr_b
+    return float(np.max(s.data) / max(s.bkg_rms, 1e-4))
+
+
 def process_single_detector_stamps(
     asdf_path: Path,
     catalog_df: pd.DataFrame,
@@ -230,9 +384,19 @@ def process_single_detector_stamps(
     l2_data: Optional[RomanL2Data] = None
 
     try:
-        l2_data = load_l2_image(asdf_path, calibrate=True)
+        l2_data = load_l2_image(
+            asdf_path,
+            calibrate=True,
+            mast_token=getattr(cfg.data, "mast_api_token", None),
+        )
         det_name = l2_data.detector.lower()
         t_load = time.perf_counter() - t0
+        _maybe_save_sky_box_debug_plot(
+            l2_data=l2_data,
+            asdf_path=asdf_path,
+            output_dir=cfg.data.output_dir,
+            is_debug=bool(getattr(cfg.pipeline, "debug", None) is not None),
+        )
 
         t_proj_start = time.perf_counter()
         ra_c, dec_c, rad, ra_min, ra_max, dec_min, dec_max = get_detector_sky_bounds(l2_data, margin_deg=0.02)
@@ -305,11 +469,10 @@ def process_single_detector_stamps(
                 "time_s": time.perf_counter() - t0,
             }
 
-        tiered = assign_stellar_tiers(
-            df=isolated,
-            bright_limit=cfg.tiers.bright_limit,
-            faint_limit=cfg.tiers.faint_limit,
-            mag_col=cfg.catalog.mag_col,
+        tiered, tier_info, is_adaptive, blend_depth, min_snr = _classify_exposure_stars(
+            isolated_df=isolated,
+            l2_data=l2_data,
+            cfg=cfg,
         )
         t_proj = time.perf_counter() - t_proj_start
 
@@ -342,6 +505,9 @@ def process_single_detector_stamps(
             stamps_cfg=cfg.stamps,
             companion_stars=full_companions,
             include_debug_cutouts=is_debug,
+            adaptive_mode=is_adaptive,
+            blend_depth=blend_depth,
+            min_snr=min_snr,
         )
         t_stamps = time.perf_counter() - t_stamps_start
 
@@ -359,6 +525,12 @@ def process_single_detector_stamps(
             "status": "SUCCESS" if n_tot > 0 else "NO_VALID_STAMPS",
             "pa_aperture": float(l2_data.pa_aperture),
             "pixel_scale": float(l2_data.pixel_scale),
+            "exposure_time": tier_info.get("exposure_time"),
+            "mu_1sigma": tier_info.get("mu_1sigma"),
+            "sky_std_val": tier_info.get("sky_std_val"),
+            "sky_box_std": tier_info.get("sky_box_std"),
+            "m_sat_est": tier_info.get("m_sat_est"),
+            "m_bright_limit": tier_info.get("m_bright_limit"),
             "load_time_s": t_load,
             "projection_time_s": t_proj,
             "stamps_time_s": t_stamps,
@@ -540,9 +712,11 @@ def run_single_detector(
         )
         resolved_canvas_size += 1
 
-    # 4. Resolve ASDF Image Path
+    # 4. Resolve ASDF Image Path or MAST/Nexus URI
     if asdf_path is not None:
-        resolved_asdf_path = Path(asdf_path)
+        resolved_asdf_path: Union[str, Path] = str(asdf_path) if is_mast_uri(asdf_path) else Path(asdf_path)
+    elif getattr(cfg.data, "uris", None):
+        resolved_asdf_path = str(cfg.data.uris[0])
     else:
         det_dir = Path(cfg.data.detectors_dir)
         pattern = f"*{resolved_detector}*.asdf"
@@ -552,7 +726,7 @@ def run_single_detector(
         else:
             resolved_asdf_path = det_dir / f"r0108301001001001001_0001_{resolved_detector}_f146_cal.asdf"
 
-    if not resolved_asdf_path.is_file():
+    if not is_mast_uri(resolved_asdf_path) and not Path(resolved_asdf_path).is_file():
         raise FileNotFoundError(f"Detector ASDF file not found: {resolved_asdf_path}")
 
     # 5. Resolve Source Catalog Path
@@ -563,9 +737,19 @@ def run_single_detector(
     else:
         resolved_catalog_path = None
 
-    # 6. Lazy Load and Calibrate L2 ASDF Image
+    # 6. Lazy Load and Calibrate L2 ASDF Image (Local path or MAST/Nexus URI)
     logger.info(f"Loading Level 2 ASDF image: {resolved_asdf_path}")
-    l2_data: RomanL2Data = load_l2_image(resolved_asdf_path, calibrate=True)
+    l2_data: RomanL2Data = load_l2_image(
+        resolved_asdf_path,
+        calibrate=True,
+        mast_token=getattr(cfg.data, "mast_api_token", None),
+    )
+    _maybe_save_sky_box_debug_plot(
+        l2_data=l2_data,
+        asdf_path=resolved_asdf_path,
+        output_dir=resolved_output_dir,
+        is_debug=bool(getattr(cfg.pipeline, "debug", None) is not None),
+    )
 
     try:
         pa_aperture = float(l2_data.pa_aperture)
@@ -642,12 +826,11 @@ def run_single_detector(
                 f"No isolated stars remained after neighbor clearance for detector {resolved_detector.upper()}."
             )
 
-        # 11. 3-Tier Stellar Assignment (Bright < 11.0, Medium 11.0-13.0, Faint >= 13.0)
-        tiered_df = assign_stellar_tiers(
-            df=isolated_df,
-            bright_limit=cfg.tiers.bright_limit,
-            faint_limit=cfg.tiers.faint_limit,
-            mag_col=cfg.catalog.mag_col,
+        # 11. 3-Tier Stellar Assignment (adaptive per-exposure DQ+SNR or legacy magnitude cuts)
+        tiered_df, tier_info, is_adaptive, blend_depth, min_snr = _classify_exposure_stars(
+            isolated_df=isolated_df,
+            l2_data=l2_data,
+            cfg=cfg,
         )
 
         # Always obtain full detector Gaia catalog for companion star masking
@@ -680,6 +863,9 @@ def run_single_detector(
             stamps_cfg=cfg.stamps,
             companion_stars=full_companions_df,
             include_debug_cutouts=is_debug,
+            adaptive_mode=is_adaptive,
+            blend_depth=blend_depth,
+            min_snr=min_snr,
         )
 
     finally:
@@ -1036,47 +1222,63 @@ def run_pipeline(
 def fast_scan_asdf_footprint(
     asdf_path: Union[str, Path],
     margin_deg: float = 0.02,
+    mast_token: Optional[str] = None,
+    is_uri: Optional[bool] = None,
 ) -> Tuple[str, Tuple[float, float, float, float, float, float, float]]:
     """
     Rapidly extract detector identifier and celestial bounding box from L2 ASDF header
-    without allocating 2D pixel image arrays (memory mapped, ~20ms execution).
+    without allocating 2D pixel image arrays. Supports both local files (memmap) and
+    Roman Nexus / MAST URIs (via MastMissions.get_product).
 
     Returns
     -------
     (detector_id, (ra_cen, dec_cen, radius_deg, ra_min, ra_max, dec_min, dec_max))
     """
-    p = Path(asdf_path)
+    use_uri = is_mast_uri(asdf_path) if is_uri is None else bool(is_uri)
+    src_name = get_source_name(asdf_path)
+
+    def _compute_bounds_from_wcs(wcs_obj: Any) -> Tuple[float, float, float, float, float, float, float]:
+        pts = [(0.0, 0.0), (4087.0, 0.0), (4087.0, 4087.0), (0.0, 4087.0), (2044.0, 2044.0)]
+        ras, decs = [], []
+        for x, y in pts:
+            r, d = wcs_obj(x, y)
+            if np.isfinite(r) and np.isfinite(d):
+                ras.append(float(r))
+                decs.append(float(d))
+        if not ras or not decs:
+            raise ValueError("WCS evaluation returned non-finite coordinates.")
+        cen_r, cen_d = wcs_obj(2044.0, 2044.0)
+        ra_cen = float(cen_r) if np.isfinite(cen_r) else 0.5 * (min(ras) + max(ras))
+        dec_cen = float(cen_d) if np.isfinite(cen_d) else 0.5 * (min(decs) + max(decs))
+        diag = np.hypot(max(ras) - min(ras), max(decs) - min(decs))
+        radius = (diag / 2.0) + margin_deg
+        return (
+            ra_cen,
+            dec_cen,
+            radius,
+            min(ras) - margin_deg,
+            max(ras) + margin_deg,
+            min(decs) - margin_deg,
+            max(decs) + margin_deg,
+        )
+
     try:
-        with asdf.open(p, memmap=True) as af:
-            det = str(af.tree["roman"]["meta"]["instrument"]["detector"]).lower()
-            wcs = af.tree["roman"]["meta"]["wcs"]
-            pts = [(0.0, 0.0), (4087.0, 0.0), (4087.0, 4087.0), (0.0, 4087.0), (2044.0, 2044.0)]
-            ras, decs = [], []
-            for x, y in pts:
-                r, d = wcs(x, y)
-                if np.isfinite(r) and np.isfinite(d):
-                    ras.append(float(r))
-                    decs.append(float(d))
-            if not ras or not decs:
-                raise ValueError("WCS evaluation returned non-finite coordinates.")
-            cen_r, cen_d = wcs(2044.0, 2044.0)
-            ra_cen = float(cen_r) if np.isfinite(cen_r) else 0.5 * (min(ras) + max(ras))
-            dec_cen = float(cen_d) if np.isfinite(cen_d) else 0.5 * (min(decs) + max(decs))
-            diag = np.hypot(max(ras) - min(ras), max(decs) - min(decs))
-            radius = (diag / 2.0) + margin_deg
-            bounds = (
-                ra_cen,
-                dec_cen,
-                radius,
-                min(ras) - margin_deg,
-                max(ras) + margin_deg,
-                min(decs) - margin_deg,
-                max(decs) + margin_deg,
-            )
-            return det, bounds
+        if use_uri:
+            with open_roman_datamodel(asdf_path, mast_token=mast_token, is_uri=True) as dm:
+                det = str(getattr(getattr(dm.meta, "instrument", None), "detector", "wfi01")).lower()
+                wcs = getattr(dm.meta, "wcs", None)
+                if wcs is None:
+                    raise ValueError(f"Missing WCS in MAST URI model: {asdf_path}")
+                return det, _compute_bounds_from_wcs(wcs)
+        else:
+            p = Path(asdf_path)
+            with asdf.open(p, memmap=True) as af:
+                det = str(af.tree["roman"]["meta"]["instrument"]["detector"]).lower()
+                wcs = af.tree["roman"]["meta"]["wcs"]
+                return det, _compute_bounds_from_wcs(wcs)
     except Exception as e:
-        logger.debug(f"Fast header scan failed for {p.name}: {e}. Falling back to load_l2_image.")
-        l2 = load_l2_image(p, calibrate=False)
+        logger.debug(f"Fast header scan failed for {src_name}: {e}. Falling back to load_l2_image.")
+        l2 = load_l2_image(asdf_path, calibrate=False, mast_token=mast_token, is_uri=use_uri)
         det = l2.detector.lower()
         bounds = get_detector_sky_bounds(l2, margin_deg=margin_deg)
         del l2
@@ -1101,18 +1303,29 @@ def _sca_file_worker_task(
         pass
 
     asdf_path_str, target_sca, hpx_cache_dir, master_catalog_path, cfg, max_stars_per_file = task_args
-    asdf_path = Path(asdf_path_str)
+    asdf_path: Union[str, Path] = asdf_path_str if is_mast_uri(asdf_path_str) else Path(asdf_path_str)
+    src_name = get_source_name(asdf_path_str)
     t0 = time.perf_counter()
     l2_data: Optional[RomanL2Data] = None
     empty_stamps: Dict[str, List[StellarStamp]] = {"bright": [], "medium": [], "faint": []}
 
     try:
-        l2_data = load_l2_image(asdf_path, calibrate=True)
+        l2_data = load_l2_image(
+            asdf_path,
+            calibrate=True,
+            mast_token=getattr(cfg.data, "mast_api_token", None),
+        )
         det_name = l2_data.detector.lower()
+        _maybe_save_sky_box_debug_plot(
+            l2_data=l2_data,
+            asdf_path=asdf_path,
+            output_dir=cfg.data.output_dir,
+            is_debug=bool(getattr(cfg.pipeline, "debug", None) is not None),
+        )
 
         if target_sca is not None and det_name != target_sca.lower():
             return det_name, empty_stamps, {
-                "file": asdf_path.name,
+                "file": src_name,
                 "detector": det_name.upper(),
                 "status": "SKIPPED_WRONG_SCA",
                 "time_s": time.perf_counter() - t0,
@@ -1141,7 +1354,7 @@ def _sca_file_worker_task(
 
         if cand.empty:
             return det_name, empty_stamps, {
-                "file": asdf_path.name,
+                "file": src_name,
                 "detector": det_name.upper(),
                 "status": "NO_STARS",
                 "time_s": time.perf_counter() - t0,
@@ -1156,7 +1369,7 @@ def _sca_file_worker_task(
         )
         if proj.empty:
             return det_name, empty_stamps, {
-                "file": asdf_path.name,
+                "file": src_name,
                 "detector": det_name.upper(),
                 "status": "NO_PROJECTED_STARS",
                 "time_s": time.perf_counter() - t0,
@@ -1180,18 +1393,17 @@ def _sca_file_worker_task(
         )
         if isolated.empty:
             return det_name, empty_stamps, {
-                "file": asdf_path.name,
+                "file": src_name,
                 "detector": det_name.upper(),
                 "status": "NO_ISOLATED_STARS",
                 "time_s": time.perf_counter() - t0,
                 "total": 0, "bright": 0, "medium": 0, "faint": 0,
             }
 
-        tiered = assign_stellar_tiers(
-            df=isolated,
-            bright_limit=cfg.tiers.bright_limit,
-            faint_limit=cfg.tiers.faint_limit,
-            mag_col=cfg.catalog.mag_col,
+        tiered, tier_info, is_adaptive, blend_depth, min_snr = _classify_exposure_stars(
+            isolated_df=isolated,
+            l2_data=l2_data,
+            cfg=cfg,
         )
 
         is_debug = bool(getattr(cfg.pipeline, "debug", None) is not None)
@@ -1202,6 +1414,9 @@ def _sca_file_worker_task(
             stamps_cfg=cfg.stamps,
             companion_stars=refined,
             include_debug_cutouts=is_debug,
+            adaptive_mode=is_adaptive,
+            blend_depth=blend_depth,
+            min_snr=min_snr,
         )
 
         n_b = len(stamps_dict.get("bright", []))
@@ -1210,7 +1425,7 @@ def _sca_file_worker_task(
         n_tot = n_b + n_m + n_f
 
         stats = {
-            "file": asdf_path.name,
+            "file": src_name,
             "detector": det_name.upper(),
             "bright": n_b,
             "medium": n_m,
@@ -1220,13 +1435,19 @@ def _sca_file_worker_task(
             "time_s": time.perf_counter() - t0,
             "pixel_scale": float(l2_data.pixel_scale),
             "pa_aperture": float(l2_data.pa_aperture),
+            "exposure_time": tier_info.get("exposure_time"),
+            "mu_1sigma": tier_info.get("mu_1sigma"),
+            "sky_std_val": tier_info.get("sky_std_val"),
+            "sky_box_std": tier_info.get("sky_box_std"),
+            "m_sat_est": tier_info.get("m_sat_est"),
+            "m_bright_limit": tier_info.get("m_bright_limit"),
         }
         return det_name, stamps_dict, stats
 
     except Exception as exc:
-        logger.warning(f"Worker failed on {asdf_path.name}: {exc}", exc_info=True)
+        logger.warning(f"Worker failed on {src_name}: {exc}", exc_info=True)
         return "unknown", empty_stamps, {
-            "file": asdf_path.name,
+            "file": src_name,
             "detector": (target_sca or "unknown").upper(),
             "status": f"ERROR: {str(exc)[:60]}",
             "time_s": time.perf_counter() - t0,
@@ -1286,59 +1507,37 @@ def prefetch_gaia_for_files(
     resolved_cache.mkdir(parents=True, exist_ok=True)
     master_cat = Path(master_catalog_path) if master_catalog_path else resolved_cfg.data.catalog_path
 
-    # Parse and expand files
-    raw_files: List[Path] = []
-    if isinstance(files, (str, Path)):
-        p_files = Path(files)
-        if p_files.is_file() and p_files.suffix.lower() in [".txt", ".lst", ".list", ".csv"]:
-            with open(p_files, "r", encoding="utf-8") as f_obj:
-                for line in f_obj:
-                    stripped = line.strip()
-                    if stripped and not stripped.startswith("#"):
-                        p_cand = Path(stripped)
-                        if not p_cand.is_file() and (p_files.parent / stripped).is_file():
-                            p_cand = p_files.parent / stripped
-                        raw_files.append(p_cand)
-        elif p_files.is_file():
-            raw_files.append(p_files)
-        elif p_files.is_dir():
-            raw_files.extend(sorted(p_files.glob("*_cal.asdf")))
-            if not raw_files:
-                raw_files.extend(sorted(p_files.glob("*.asdf")))
-        else:
-            raise FileNotFoundError(f"Specified input path does not exist: {p_files}")
-    else:
-        for f in files:
-            p = Path(f)
-            if p.is_file():
-                raw_files.append(p)
+    # Parse and expand files or MAST/Nexus URIs
+    raw_files: List[str] = _expand_input_sources(files)
 
     if not raw_files:
-        raise ValueError("No valid input L2 ASDF files found to prefetch.")
+        raise ValueError("No valid input L2 ASDF files or URIs found to prefetch.")
 
     from romanepsf.config import normalize_sca_id
     target_sca = normalize_sca_id(sca_id) if sca_id else None
+    mast_token = getattr(resolved_cfg.data, "mast_api_token", None)
 
-    file_footprints: List[Tuple[Path, Tuple[float, float, float, float, float, float, float]]] = []
+    file_footprints: List[Tuple[str, Tuple[float, float, float, float, float, float, float]]] = []
     num_files = len(raw_files)
     num_workers = min(32, max(4, os.cpu_count() or 8))
     logger.info(
-        f"Scanning celestial footprints across {num_files} ASDF file(s) "
+        f"Scanning celestial footprints across {num_files} ASDF input(s) "
         f"using {num_workers} parallel I/O threads..."
     )
 
-    def _scan_worker(f_path: Path) -> Optional[Tuple[Path, str, Any]]:
+    def _scan_worker(f_src: str) -> Optional[Tuple[str, str, Any]]:
+        fname = get_source_name(f_src)
         if target_sca is not None:
-            # Fast-path: skip files for other SCAs if detector is encoded in filename
-            fname_lower = f_path.name.lower()
+            # Fast-path: skip files/URIs for other SCAs if detector is encoded in filename
+            fname_lower = fname.lower()
             m = re.search(r"_wfi(\d{2})[_\.]", fname_lower)
             if m and f"wfi{m.group(1)}" != target_sca:
                 return None
         try:
-            det, fp = fast_scan_asdf_footprint(f_path)
-            return (f_path, det, fp)
+            det, fp = fast_scan_asdf_footprint(f_src, mast_token=mast_token)
+            return (f_src, det, fp)
         except Exception as err:
-            logger.warning(f"Error scanning footprint for {f_path.name}: {err}")
+            logger.warning(f"Error scanning footprint for {fname}: {err}")
             return None
 
     import concurrent.futures
@@ -1465,62 +1664,44 @@ def run_sca_batch_pipeline(
     resolved_hpx_dir = resolved_cfg.data.gaia_cache_dir
     resolved_hpx_dir.mkdir(parents=True, exist_ok=True)
 
-    # 2. Parse and Expand Input File List
-    raw_files: List[Path] = []
-    if isinstance(files, (str, Path)):
-        p_files = Path(files)
-        if p_files.is_file() and p_files.suffix.lower() in [".txt", ".lst", ".list", ".csv"]:
-            with open(p_files, "r", encoding="utf-8") as f:
-                for line in f:
-                    stripped = line.strip()
-                    if stripped and not stripped.startswith("#"):
-                        raw_files.append(Path(stripped))
-        elif p_files.is_file():
-            raw_files.append(p_files)
-        elif p_files.is_dir():
-            raw_files.extend(sorted(p_files.glob("*_cal.asdf")))
-        else:
-            raise FileNotFoundError(f"Specified input path does not exist: {p_files}")
-    else:
-        for f in files:
-            p = Path(f)
-            if p.is_file():
-                raw_files.append(p)
+    # 2. Parse and Expand Input File Paths or MAST/Nexus URIs
+    raw_files: List[str] = _expand_input_sources(files)
 
     if not raw_files:
-        raise ValueError("No valid input L2 ASDF files found to process.")
+        raise ValueError("No valid input L2 ASDF files or URIs found to process.")
 
-    logger.info(f"Loaded {len(raw_files)} total input file path(s).")
+    logger.info(f"Loaded {len(raw_files)} total input source(s).")
 
     # 3. Detect or Filter Target SCA
     from romanepsf.config import normalize_sca_id
+    mast_token = getattr(resolved_cfg.data, "mast_api_token", None)
     target_sca = normalize_sca_id(sca_id) if sca_id else None
     if target_sca is None:
-        # Auto-detect from first file
-        det_found, _ = fast_scan_asdf_footprint(raw_files[0])
+        # Auto-detect from first source
+        det_found, _ = fast_scan_asdf_footprint(raw_files[0], mast_token=mast_token)
         target_sca = normalize_sca_id(det_found)
-        logger.info(f"Auto-detected target SCA: {target_sca.upper()} from {raw_files[0].name}")
+        logger.info(f"Auto-detected target SCA: {target_sca.upper()} from {get_source_name(raw_files[0])}")
 
-    # Filter files belonging to target_sca
-    matching_files: List[Path] = []
+    # Filter sources belonging to target_sca
+    matching_files: List[str] = []
     pattern = re.compile(rf"_{target_sca}_", re.IGNORECASE)
     for f in raw_files:
-        if pattern.search(f.name):
+        if pattern.search(get_source_name(f)):
             matching_files.append(f)
 
     if not matching_files:
-        # Fallback to header inspection if filename doesn't contain standard SCA token
+        # Fallback to header inspection if filename/URI doesn't contain standard SCA token
         logger.info(f"Filename pattern didn't match '{target_sca}'; verifying via ASDF headers...")
         for f in raw_files:
-            det, _ = fast_scan_asdf_footprint(f)
+            det, _ = fast_scan_asdf_footprint(f, mast_token=mast_token)
             if det == target_sca:
                 matching_files.append(f)
 
     if not matching_files:
-        raise ValueError(f"No files matched target SCA '{target_sca.upper()}' out of {len(raw_files)} inputs.")
+        raise ValueError(f"No files/URIs matched target SCA '{target_sca.upper()}' out of {len(raw_files)} inputs.")
 
     logger.info(
-        f"Selected {len(matching_files)} file(s) for target SCA: {target_sca.upper()}"
+        f"Selected {len(matching_files)} input(s) for target SCA: {target_sca.upper()}"
     )
 
     # 4. Pre-Flight Spatial Harvesting (Zero Gaia API Overload)
@@ -1582,7 +1763,7 @@ def run_sca_batch_pipeline(
         tier_caps[tier] = int(cap) if cap is not None else None
 
     def _prune_pooled_stamps(pool: Dict[str, List[StellarStamp]], force: bool = False) -> None:
-        """Streaming reservoir pruning by SNR to keep memory strictly bounded."""
+        """Streaming reservoir pruning by empirical blend-depth SNR to keep memory strictly bounded."""
         if debug_x is not None:
             return
         for tier_name in ["bright", "medium", "faint"]:
@@ -1592,7 +1773,7 @@ def run_sca_batch_pipeline(
             thresh = c if force else int(c * 1.25)
             if len(pool[tier_name]) > thresh:
                 pool[tier_name].sort(
-                    key=lambda s: float(np.max(s.data) / max(s.bkg_rms, 1e-4)),
+                    key=_stamp_quality_score,
                     reverse=True,
                 )
                 pool[tier_name] = pool[tier_name][:c]

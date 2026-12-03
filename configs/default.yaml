@@ -19,6 +19,8 @@ data:
   catalog_path: "/Users/pmsanch1/storage/ROMAN/simulated_comissioning/PID1083/detectors/code/r0108301001001001001_0001_wfi_source_catalog.csv"
   output_dir: "output"
   cache_dir: "cache"
+  uri_list: null              # Optional text file listing Roman Nexus/MAST URIs (one per line)
+  mast_api_token: null        # Optional MAST API token (falls back to MAST_API_TOKEN env var)
   filter_name: "F146"
   detectors: ["wfi01"]        # Options: ["wfi01"], or ["all"], or explicit list ["wfi01", ..., "wfi18"]
 
@@ -34,8 +36,8 @@ catalog:
   roundtrip_tolerance_arcsec: 0.5
 
 tiers:
-  bright_limit: 11.0          # F146 < 11.0: Extended Wings & 6-fold Diffraction Spikes
-  faint_limit: 13.0           # 11.0 <= F146 < 13.0: Transition Overlap; F146 >= 13.0: Unsaturated Core
+  mode: "adaptive"            # 'adaptive' (DQ saturation + SNR per exposure) | 'magnitude' (legacy)
+  min_snr: 5.0                # Minimum annular SNR at blend_depth (against measured exposure noise)
   max_stars_per_tier:
     bright: 20
     medium: 50
@@ -50,7 +52,7 @@ stamps:
   dq_flags_to_mask: ["DO_NOT_USE", "SATURATED", "DROPOUT"]
   faint_core_protect_finite: true
   background:
-    annulus_depth: [27.0, 28.0] # Surface brightness depth (mag/arcsec^2) for annular sky estimation
+    annulus_depth: [29.0, 31.0] # Surface brightness depth (mag/arcsec^2) for annular sky estimation
     sigma_upper: 2.0           # astropy.stats.sigma_clipped_stats upper threshold
     sigma_lower: 3.0           # astropy.stats.sigma_clipped_stats lower threshold
     max_iters: 10              # Maximum clipping iterations
@@ -89,24 +91,11 @@ profile:
 assembly:
   canvas_size: 1025           # Canvas dimension: 1025x1025 or 2049x2049 (odd integer)
   stack_sigma_clip: 3.0
+  weighting: "inverse_variance" # 'inverse_variance' (w_i = 1/(k_i * bkg_rms_i)^2) | 'unweighted'
+  norm_depth: [20.0, 22.0]    # Surface brightness range (mag/arcsec^2) for normalization & tier spacing
+  blend_depth: [24.0, 25.0]   # Surface brightness range (mag/arcsec^2) for blending & SNR star selection
   oversampling_faint: 4       # Subpixel oversampling around 4x for faint tier core
   oversampling_medium: 4      # Subpixel oversampling around 4x for medium tier transition
-  overlap_fm:
-    mode: "pixel"             # Options: 'auto', 'depth', 'pixel'
-    norm_depth: [20.0, 23.0]  # Surface brightness range (mag/arcsec^2) for flux scale normalization
-    blend_depth: [25.0, 27.0] # Surface brightness range (mag/arcsec^2) for annular blending
-    r_min: 8.0                # Normalization inner radius (px)
-    r_max: 16.0               # Normalization outer radius (px)
-    blend_start: 10.0         # Smooth raised-cosine blend start (px)
-    blend_end: 18.0           # Smooth raised-cosine blend end (px)
-  overlap_mb:
-    mode: "pixel"             # Options: 'auto', 'depth', 'pixel'
-    norm_depth: [20.0, 23.0]  # Surface brightness range (mag/arcsec^2) for flux scale normalization
-    blend_depth: [25.0, 27.0] # Surface brightness range (mag/arcsec^2) for annular blending
-    r_min: 22.0               # Normalization inner radius (px)
-    r_max: 45.0               # Normalization outer radius (px)
-    blend_start: 30.0         # Smooth raised-cosine blend start (px)
-    blend_end: 48.0           # Smooth raised-cosine blend end (px)
   normalize_flux: true
 
 validation:

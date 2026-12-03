@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import copy
 import logging
 import yaml
@@ -135,6 +135,9 @@ class DataSection:
     cache_dir: Path = field(default_factory=lambda: Path("cache"))
     gaia_cache_dir: Path = field(default_factory=lambda: Path("cache/gaia_healpix"))
     file_list: Optional[Path] = None
+    uri_list: Optional[Path] = None
+    uris: Optional[List[str]] = None
+    mast_api_token: Optional[str] = None
     sca: Optional[str] = None
     filter_name: str = "F146"
     detectors: List[str] = field(default_factory=lambda: ["wfi01"])
@@ -154,6 +157,16 @@ class DataSection:
             self.gaia_cache_dir = Path(self.gaia_cache_dir)
         if isinstance(self.file_list, str):
             self.file_list = Path(self.file_list)
+        if isinstance(self.uri_list, str):
+            self.uri_list = Path(self.uri_list)
+        if isinstance(self.uris, str):
+            self.uris = [u.strip() for u in self.uris.split(",") if u.strip()]
+        elif isinstance(self.uris, (list, tuple)):
+            self.uris = [str(u).strip() for u in self.uris if str(u).strip()]
+        if self.mast_api_token is not None and str(self.mast_api_token).strip().lower() in ["none", "null", ""]:
+            self.mast_api_token = None
+        elif self.mast_api_token is not None:
+            self.mast_api_token = str(self.mast_api_token).strip()
         if self.sca is not None:
             self.sca = normalize_sca_id(self.sca)
         if isinstance(self.detectors, str):
@@ -184,11 +197,17 @@ class TierCounts:
 
 @dataclass
 class TiersSection:
-    bright_limit: float = 11.0
-    faint_limit: float = 13.0
+    mode: str = "adaptive"                # 'adaptive' (DQ + SNR per exposure) | 'magnitude' (legacy fixed cuts)
+    min_snr: float = 5.0                  # Minimum annular SNR required at blend_depth
+    core_saturation_radius_px: float = 3.0
+    bright_limit: float = 11.0            # Legacy fallback when mode == 'magnitude'
+    faint_limit: float = 13.0             # Legacy fallback when mode == 'magnitude'
     max_stars_per_tier: TierCounts = field(default_factory=TierCounts)
 
     def __post_init__(self):
+        self.mode = str(self.mode).lower().strip()
+        self.min_snr = float(self.min_snr)
+        self.core_saturation_radius_px = float(self.core_saturation_radius_px)
         if isinstance(self.max_stars_per_tier, dict):
             self.max_stars_per_tier = TierCounts(**self.max_stars_per_tier)
 
@@ -202,7 +221,7 @@ class StampSizes:
 
 @dataclass
 class BackgroundSection:
-    annulus_depth: List[float] = field(default_factory=lambda: [27.0, 28.0])
+    annulus_depth: List[float] = field(default_factory=lambda: [29.0, 31.0])
     sigma_upper: float = 2.0
     sigma_lower: float = 3.0
     max_iters: int = 10
@@ -393,13 +412,18 @@ class OverlapAnnulusConfig:
 class AssemblySection:
     canvas_size: int = 1025
     stack_sigma_clip: float = 3.0
+    norm_depth: Tuple[float, float] = (20.0, 22.0)
+    blend_depth: Tuple[float, float] = (24.0, 25.0)
+    min_snr: Optional[float] = None
+    weighting: str = "inverse_variance"   # 'inverse_variance' | 'unweighted'
+    adaptive_radii: bool = True           # Derive cross-tier radii dynamically from norm_depth, blend_depth, min_snr
     overlap_fm: OverlapAnnulusConfig = field(default_factory=lambda: OverlapAnnulusConfig(
         r_min=8.0, r_max=16.0, blend_start=10.0, blend_end=18.0,
-        mode="auto", norm_depth=(20.0, 23.0), blend_depth=(25.0, 27.0)
+        mode="auto", norm_depth=(20.0, 22.0), blend_depth=(24.0, 25.0)
     ))
     overlap_mb: OverlapAnnulusConfig = field(default_factory=lambda: OverlapAnnulusConfig(
         r_min=22.0, r_max=45.0, blend_start=30.0, blend_end=48.0,
-        mode="auto", norm_depth=(20.0, 23.0), blend_depth=(25.0, 27.0)
+        mode="auto", norm_depth=(20.0, 22.0), blend_depth=(24.0, 25.0)
     ))
     normalize_flux: bool = True
     oversampling_faint: int = 4
@@ -412,6 +436,13 @@ class AssemblySection:
     bright_max: int = 1001
 
     def __post_init__(self):
+        if self.norm_depth is not None:
+            self.norm_depth = tuple(float(x) for x in self.norm_depth)
+        if self.blend_depth is not None:
+            self.blend_depth = tuple(float(x) for x in self.blend_depth)
+        if self.min_snr is not None:
+            self.min_snr = float(self.min_snr)
+        self.weighting = str(self.weighting).lower().strip()
         if isinstance(self.overlap_fm, dict):
             self.overlap_fm = OverlapAnnulusConfig(**self.overlap_fm)
         if isinstance(self.overlap_mb, dict):
@@ -496,10 +527,19 @@ class PipelineConfig:
             elif self.stamps.background != BackgroundSection() and self.background == BackgroundSection():
                 self.background = self.stamps.background
 
-        # Propagate tier limits and stamp footprints to assembly section
+        # Propagate tier limits, min_snr, and stamp footprints to assembly section
         if hasattr(self, "tiers") and hasattr(self, "assembly"):
             self.assembly.bright_limit = getattr(self.tiers, "bright_limit", self.assembly.bright_limit)
             self.assembly.faint_limit = getattr(self.tiers, "faint_limit", self.assembly.faint_limit)
+            if self.assembly.min_snr is None:
+                self.assembly.min_snr = getattr(self.tiers, "min_snr", 5.0)
+            if getattr(self.tiers, "mode", "adaptive") == "magnitude":
+                # Respect explicit pixel overlap settings when running legacy magnitude mode
+                if (
+                    getattr(self.assembly.overlap_fm, "mode", "auto") == "pixel"
+                    or getattr(self.assembly.overlap_mb, "mode", "auto") == "pixel"
+                ):
+                    self.assembly.adaptive_radii = False
         if hasattr(self, "stamps") and hasattr(self, "assembly"):
             sizes = getattr(self.stamps, "sizes", None)
             if sizes is not None:
@@ -509,9 +549,31 @@ class PipelineConfig:
 
     def validate(self) -> None:
         """Validate logical relationships and parameter constraints."""
+        if str(self.tiers.mode).lower() not in ("adaptive", "magnitude"):
+            raise ValueError(
+                f"tiers.mode must be 'adaptive' or 'magnitude', got '{self.tiers.mode}'"
+            )
+        if self.tiers.min_snr <= 0:
+            raise ValueError(
+                f"tiers.min_snr must be strictly positive, got {self.tiers.min_snr}"
+            )
         if self.tiers.bright_limit >= self.tiers.faint_limit:
             raise ValueError(
                 f"bright_limit must be strictly less than faint_limit: {self.tiers.bright_limit} >= {self.tiers.faint_limit}"
+            )
+        if self.assembly.norm_depth is not None:
+            if len(self.assembly.norm_depth) != 2 or self.assembly.norm_depth[0] >= self.assembly.norm_depth[1]:
+                raise ValueError(
+                    f"assembly.norm_depth must be [min, max] with min < max, got {self.assembly.norm_depth}"
+                )
+        if self.assembly.blend_depth is not None:
+            if len(self.assembly.blend_depth) != 2 or self.assembly.blend_depth[0] >= self.assembly.blend_depth[1]:
+                raise ValueError(
+                    f"assembly.blend_depth must be [min, max] with min < max, got {self.assembly.blend_depth}"
+                )
+        if str(self.assembly.weighting).lower() not in ("inverse_variance", "unweighted"):
+            raise ValueError(
+                f"assembly.weighting must be 'inverse_variance' or 'unweighted', got '{self.assembly.weighting}'"
             )
 
         if self.pipeline.debug is not None and self.pipeline.debug <= 0:

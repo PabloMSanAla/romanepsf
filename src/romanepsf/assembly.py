@@ -32,9 +32,16 @@ def stack_tier_stamps_torch(
     stamp_list: List[StellarStamp],
     device: Union[str, torch.device] = "cpu",
     sigma_clip: float = 3.0,
-) -> Tuple[np.ndarray, np.ndarray]:
+    weighting: str = "unweighted",
+    return_variance: bool = False,
+) -> Union[Tuple[np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """
     Stack aligned stamps within a tier using PyTorch tensor acceleration and outlier rejection.
+
+    Supports both unweighted nanmedian stacking ('unweighted') and inverse-variance weighted
+    stacking in normalized PSF space ('inverse_variance'), where each stamp i with photometric
+    normalization factor k_i and background RMS bkg_rms_i receives weight:
+        w_i = 1 / (k_i * bkg_rms_i)^2
 
     Parameters
     ----------
@@ -44,10 +51,14 @@ def stack_tier_stamps_torch(
         PyTorch device ('cpu', 'mps', 'cuda', 'auto').
     sigma_clip : float, default 3.0
         Sigma clipping threshold for outlier pixel rejection.
+    weighting : {'unweighted', 'inverse_variance'}, default 'unweighted'
+        Pixel combination weighting strategy across stamps.
+    return_variance : bool, default False
+        If True, returns (stacked_2d_psf, coverage_map, variance_map).
 
     Returns
     -------
-    (stacked_2d_psf, weight_coverage_map) : Tuple[np.ndarray, np.ndarray]
+    (stacked_2d_psf, weight_coverage_map[, variance_map])
     """
     if not stamp_list:
         raise ValueError("Cannot stack an empty stamp list.")
@@ -63,9 +74,10 @@ def stack_tier_stamps_torch(
         max_sz += 1
     half_max = (max_sz - 1) // 2
 
-    # Pad/crop all stamps to max_sz
+    # Pad/crop all stamps to max_sz and collect normalized noise estimates
     data_cube = []
     mask_cube = []
+    sigma_norms: List[float] = []
 
     for s in stamp_list:
         d = np.asarray(s.data, dtype=np.float32).copy()
@@ -90,29 +102,72 @@ def stack_tier_stamps_torch(
         data_cube.append(d_pad)
         mask_cube.append((~m_pad) & np.isfinite(d_pad))
 
+        k_i = float(getattr(s, "norm_factor", 1.0) or 1.0)
+        rms_i = float(getattr(s, "bkg_rms", 0.0) or 0.0)
+        sig_i = abs(k_i) * rms_i
+        sigma_norms.append(sig_i if (np.isfinite(sig_i) and sig_i > 0.0) else np.nan)
+
     # Convert to PyTorch tensors on compute device
     tensor_cube = torch.tensor(np.array(data_cube), dtype=torch.float32, device=dev)
     valid_cube = torch.tensor(np.array(mask_cube), dtype=torch.bool, device=dev)
 
-    # 1. First-pass median along stack dimension (dim=0)
+    sig_arr = np.asarray(sigma_norms, dtype=np.float64)
+    has_valid_sigmas = bool(np.any(np.isfinite(sig_arr) & (sig_arr > 0.0)))
+    use_ivw = str(weighting).lower().strip() == "inverse_variance" and has_valid_sigmas
+
+    # 1. First-pass robust median along stack dimension (dim=0)
     med_2d = torch.nanmedian(tensor_cube, dim=0).values
 
-    # 2. Sigma clipping pass (activated when N >= 3)
+    # 2. Outlier rejection pass (activated when N >= 3)
     if tensor_cube.shape[0] >= 3:
         diff = torch.abs(tensor_cube - med_2d.unsqueeze(0))
-        # Robust standard deviation via Median Absolute Deviation (MAD)
         mad = torch.nanmedian(diff, dim=0).values * 1.4826
         mad = torch.nan_to_num(mad, nan=0.0)
         mad_clamped = torch.clamp(mad, min=1e-6)
 
-        outlier_mask = (diff > (sigma_clip * mad_clamped.unsqueeze(0)))
+        if use_ivw:
+            med_sig = float(np.nanmedian(sig_arr[np.isfinite(sig_arr) & (sig_arr > 0.0)]))
+            sig_filled = np.where(np.isfinite(sig_arr) & (sig_arr > 0.0), sig_arr, med_sig)
+            sig_t = torch.tensor(sig_filled, dtype=torch.float32, device=dev).view(-1, 1, 1)
+            # Combine per-stamp noise with empirical pixel MAD so PSF core gradients aren't over-clipped
+            scale_eff = torch.maximum(sig_t, mad_clamped.unsqueeze(0))
+            outlier_mask = diff > (sigma_clip * scale_eff)
+        else:
+            outlier_mask = diff > (sigma_clip * mad_clamped.unsqueeze(0))
         tensor_cube[outlier_mask] = float("nan")
     else:
+        mad = torch.zeros((max_sz, max_sz), dtype=torch.float32, device=dev)
         outlier_mask = torch.zeros_like(valid_cube)
 
-    # 3. Final nanmedian after outlier rejection
-    final_stack = torch.nanmedian(tensor_cube, dim=0).values
-    final_coverage = torch.sum(valid_cube & (~outlier_mask), dim=0)
+    keep_mask = valid_cube & (~outlier_mask)
+    final_coverage = torch.sum(keep_mask, dim=0)
+
+    # 3. Final combination + variance propagation
+    if use_ivw:
+        med_sig = float(np.nanmedian(sig_arr[np.isfinite(sig_arr) & (sig_arr > 0.0)]))
+        sig_filled = np.where(np.isfinite(sig_arr) & (sig_arr > 0.0), sig_arr, med_sig)
+        # Normalize weights by median sigma^2 for numerical stability in float32
+        rel_w = (med_sig / sig_filled) ** 2
+        # Guard against extreme single-star weight domination (>1e4x median)
+        rel_w = np.clip(rel_w, 1e-4, 1e4)
+        w_t = torch.tensor(rel_w, dtype=torch.float32, device=dev).view(-1, 1, 1)
+        w_masked = torch.where(keep_mask, w_t, torch.zeros_like(tensor_cube))
+        val_clean = torch.where(keep_mask, tensor_cube, torch.zeros_like(tensor_cube))
+
+        w_sum = torch.sum(w_masked, dim=0)
+        final_stack = torch.where(w_sum > 0.0, torch.sum(w_masked * val_clean, dim=0) / torch.clamp(w_sum, min=1e-30), torch.zeros_like(w_sum))
+        # Exact propagated variance: Var = med_sig^2 / sum(rel_w_i) = 1 / sum(1 / sig_i^2)
+        var_t = torch.where(w_sum > 0.0, (float(med_sig ** 2)) / torch.clamp(w_sum, min=1e-30), torch.full_like(w_sum, float("nan")))
+        var_np = var_t.cpu().numpy()
+    else:
+        final_stack = torch.nanmedian(tensor_cube, dim=0).values
+        cov_f = torch.clamp(final_coverage.to(torch.float32), min=1.0)
+        if has_valid_sigmas:
+            med_sig = float(np.nanmedian(sig_arr[np.isfinite(sig_arr) & (sig_arr > 0.0)]))
+            var_t = torch.where(final_coverage > 0, (float(med_sig ** 2) * (np.pi / 2.0)) / cov_f, torch.full_like(cov_f, float("nan")))
+        else:
+            var_t = torch.where(final_coverage > 0, (mad ** 2) / cov_f, torch.full_like(cov_f, float("nan")))
+        var_np = var_t.cpu().numpy()
 
     stack_np = final_stack.cpu().numpy()
     cov_np = final_coverage.cpu().numpy()
@@ -128,6 +183,8 @@ def stack_tier_stamps_torch(
         if len(pos_box) > 0:
             stack_np[half_max, half_max] = float(np.median(pos_box))
 
+    if return_variance:
+        return stack_np, cov_np, var_np
     return stack_np, cov_np
 
 
@@ -309,9 +366,30 @@ def normalize_stamps_within_tier(
     if not cand_indices:
         return stamp_list
 
-    rng = np.random.RandomState(random_seed)
-    ref_idx = int(rng.choice(cand_indices))
+    # Deterministically select highest-SNR reference star near the tier's median magnitude
+    cand_mags = np.array([
+        float(stamp_list[i].mag) if (stamp_list[i].mag is not None and np.isfinite(stamp_list[i].mag)) else 15.0
+        for i in cand_indices
+    ], dtype=float)
+    q25, q75 = np.percentile(cand_mags, [25, 75])
+    central_cands = [i for i, m in zip(cand_indices, cand_mags) if (m >= q25 - 1e-6 and m <= q75 + 1e-6)]
+    if not central_cands:
+        central_cands = cand_indices
+
+    def _ref_score(idx: int) -> float:
+        st = stamp_list[idx]
+        snr_b = float(getattr(st, "snr_blend", 0.0) or 0.0)
+        if snr_b > 0.0 and np.isfinite(snr_b):
+            return snr_b
+        rms = float(getattr(st, "bkg_rms", 0.0) or 0.0)
+        peak = float(np.nanmax(st.data)) if st.data is not None else 0.0
+        return peak / max(rms, 1e-4)
+
+    ref_idx = max(central_cands, key=_ref_score)
     ref_star = stamp_list[ref_idx]
+    ref_mag = float(ref_star.mag) if (ref_star.mag is not None and np.isfinite(ref_star.mag)) else 15.0
+    ref_r_sat = float(getattr(ref_star, "r_sat_px", 0.0) or 0.0)
+    ref_max_r = float(ref_star.data.shape[0] - 1) / 2.0
 
     r_ref, p_ref = measure_radial_profile_1d(
         ref_star.data,
@@ -323,7 +401,7 @@ def normalize_stamps_within_tier(
     from romanepsf.profile import get_psf_extension_moffat
 
     d_min = float(norm_depth[0]) if norm_depth else 20.0
-    d_max = float(norm_depth[1]) if norm_depth and len(norm_depth) > 1 else 23.0
+    d_max = float(norm_depth[1]) if norm_depth and len(norm_depth) > 1 else 22.0
     if d_max <= d_min:
         d_max = d_min + 1.0
 
@@ -336,14 +414,18 @@ def normalize_stamps_within_tier(
             continue
 
         mag_val = float(s.mag) if (s.mag is not None and np.isfinite(s.mag)) else 15.0
-        r_min_arc = float(get_psf_extension_moffat(mag_val, depth=d_min))
-        r_max_arc = float(get_psf_extension_moffat(mag_val, depth=d_max))
-        r_min = r_min_arc / pixel_scale
+        s_r_sat = float(getattr(s, "r_sat_px", 0.0) or 0.0)
+        # Use the fainter star's norm_depth so both stars have high SNR in the overlap annulus,
+        # while staying safely outside both stars' saturated cores.
+        overlap_mag = max(mag_val, ref_mag)
+        r_min_arc = float(get_psf_extension_moffat(overlap_mag, depth=d_min))
+        r_max_arc = float(get_psf_extension_moffat(overlap_mag, depth=d_max))
+        r_min = max(r_min_arc / pixel_scale, max(ref_r_sat, s_r_sat) + 2.0)
         r_max = r_max_arc / pixel_scale
 
-        max_stamp_r = float(s.data.shape[0] - 1) / 2.0
+        max_stamp_r = min(float(s.data.shape[0] - 1) / 2.0, ref_max_r)
         r_min = max(1.0, min(r_min, max_stamp_r - 2.0))
-        r_max = max(r_min + 1.0, min(r_max, max_stamp_r - 0.5))
+        r_max = max(r_min + 1.5, min(r_max, max_stamp_r - 0.5))
 
         r_s, p_s = measure_radial_profile_1d(
             s.data,
@@ -498,6 +580,192 @@ def _embed_or_crop_canvas(image: np.ndarray, target_sz: int) -> np.ndarray:
     return canvas
 
 
+def compute_tier_effective_mag(
+    stamp_list: List[StellarStamp],
+    fallback_mag: float = 15.0,
+) -> float:
+    """
+    Compute the inverse-variance weighted effective magnitude of stars actually
+    present in a tier, using w_i = 1 / (k_i * bkg_rms_i)^2 when available.
+    """
+    if not stamp_list:
+        return float(fallback_mag)
+
+    mags = []
+    weights = []
+    for s in stamp_list:
+        m = getattr(s, "mag", None)
+        if m is None or not np.isfinite(m):
+            continue
+        k_i = float(getattr(s, "norm_factor", 1.0) or 1.0)
+        rms_i = float(getattr(s, "bkg_rms", 0.0) or 0.0)
+        sig_i = abs(k_i) * rms_i
+        w_i = (1.0 / (sig_i ** 2)) if (np.isfinite(sig_i) and sig_i > 0.0) else np.nan
+        mags.append(float(m))
+        weights.append(w_i)
+
+    if not mags:
+        return float(fallback_mag)
+
+    mags_arr = np.asarray(mags, dtype=np.float64)
+    w_arr = np.asarray(weights, dtype=np.float64)
+    if np.all(np.isfinite(w_arr) & (w_arr > 0.0)):
+        # Clip extreme single-star weight dominance to match stacking behavior
+        med_w = float(np.median(w_arr))
+        w_clipped = np.clip(w_arr / max(med_w, 1e-30), 1e-4, 1e4)
+        return float(np.sum(mags_arr * w_clipped) / np.sum(w_clipped))
+
+    return float(np.median(mags_arr))
+
+
+def measure_tier_safe_and_snr_radii(
+    psf_2d: np.ndarray,
+    cov_2d: np.ndarray,
+    var_2d: Optional[np.ndarray],
+    r_prof: np.ndarray,
+    prof_1d: np.ndarray,
+    err_1d: Optional[np.ndarray] = None,
+    min_snr: float = 5.0,
+    min_cov_frac: float = 0.50,
+    growth_rate: float = 1.03,
+) -> Tuple[float, float]:
+    """
+    Measure two empirical radial limits on a stacked 2D tier PSF:
+    1. r_safe_inner: smallest radius >= 1 px where azimuthal unmasked coverage >= min_cov_frac
+       (keeps normalization outside a saturated core).
+    2. r_snr_outer: largest radius where the 1D radial profile stays above min_snr
+       using propagated 2D variance (or annular dispersion err_1d).
+    """
+    ny, nx = psf_2d.shape
+    cx, cy = (nx - 1) / 2.0, (ny - 1) / 2.0
+    max_r = float(min(cx, cy))
+
+    yy, xx = np.indices((ny, nx))
+    r_grid = np.hypot(xx - cx, yy - cy)
+
+    # 1. Inner safe unsaturated radius from coverage map
+    # Require pixels to be supported by at least 50% of the tier's peak coverage so a single
+    # unsaturated outlier star does not mask the true core saturation radius of the tier.
+    r_int = np.floor(r_grid + 0.5).astype(np.int32)
+    max_r_int = int(max_r)
+    r_safe_inner = 1.0
+    if max_r_int >= 2:
+        max_cov = int(np.max(cov_2d)) if cov_2d.size > 0 else 1
+        min_star_cov = max(1, int(np.ceil(0.5 * max_cov)))
+        valid_2d = (cov_2d >= min_star_cov) & np.isfinite(psf_2d)
+        r_flat = r_int.ravel()
+        in_bounds = r_flat <= max_r_int
+        r_b = r_flat[in_bounds]
+        tot_per_r = np.bincount(r_b, minlength=max_r_int + 1)
+        val_per_r = np.bincount(r_b, weights=valid_2d.ravel()[in_bounds].astype(np.float64), minlength=max_r_int + 1)
+        frac_per_r = np.divide(val_per_r, np.maximum(tot_per_r, 1), dtype=np.float64)
+        # First radius >= 1 where well-supported unmasked azimuthal fraction >= min_cov_frac
+        good_r = np.where((np.arange(max_r_int + 1) >= 1) & (frac_per_r >= min_cov_frac))[0]
+        if len(good_r) > 0:
+            r_safe_inner = float(good_r[0])
+
+    # 2. Outer SNR limit radius from 1D profile and propagated variance
+    r_snr_outer = max_r * 0.95
+    if r_prof is None or prof_1d is None or len(r_prof) == 0:
+        return r_safe_inner, r_snr_outer
+
+    r_arr = np.asarray(r_prof, dtype=np.float64)
+    p_arr = np.asarray(prof_1d, dtype=np.float64)
+
+    # Estimate standard error of the radial profile mean in each radial bin
+    bin_err = np.full_like(p_arr, np.nan)
+    if var_2d is not None and var_2d.shape == psf_2d.shape:
+        var_clean = np.where((cov_2d > 0) & np.isfinite(var_2d) & (var_2d > 0.0), var_2d, np.nan)
+        for i, rv in enumerate(r_arr):
+            dr = max(0.5, 0.5 * (growth_rate - 1.0) * rv)
+            ring = (r_grid >= max(0.0, rv - dr)) & (r_grid <= rv + dr) & np.isfinite(var_clean)
+            n_ring = int(np.sum(ring))
+            if n_ring >= 3:
+                # Variance of average of N independent pixels with variances v_j is mean(v_j) / N
+                bin_err[i] = float(np.sqrt(np.mean(var_clean[ring]) / float(n_ring)))
+
+    # Fallback to err_1d / sqrt(2 * pi * r * dr) where var_2d didn't produce positive bin_err
+    if err_1d is not None and len(err_1d) == len(p_arr):
+        e_arr = np.asarray(err_1d, dtype=np.float64)
+        missing = (~np.isfinite(bin_err)) | (bin_err <= 0.0)
+        dr_arr = np.maximum(1.0, (growth_rate - 1.0) * r_arr)
+        n_est = np.maximum(2.0 * np.pi * np.maximum(r_arr, 0.5) * dr_arr, 1.0)
+        fb_err = e_arr / np.sqrt(n_est)
+        bin_err = np.where(missing, fb_err, bin_err)
+
+    valid_snr = np.isfinite(p_arr) & np.isfinite(bin_err) & (bin_err > 0.0)
+    if np.any(valid_snr):
+        snr_prof = np.where(valid_snr, p_arr / np.maximum(bin_err, 1e-30), 0.0)
+        # Walk outward starting from the peak-SNR bin at or outside r_safe_inner
+        eligible = np.where((r_arr >= max(r_safe_inner, 1.0)) & (snr_prof >= float(min_snr)))[0]
+        if len(eligible) > 0:
+            peak_pos = eligible[int(np.argmax(snr_prof[eligible]))]
+            tail = eligible[eligible >= peak_pos]
+            last_good = tail[0]
+            for idx in tail[1:]:
+                if idx - last_good <= 3:
+                    last_good = idx
+                else:
+                    break
+            r_snr_outer = float(min(r_arr[last_good], max_r * 0.95))
+        else:
+            r_snr_outer = float(min(max(r_safe_inner + 4.0, 6.0), max_r * 0.95))
+
+    return float(r_safe_inner), float(max(r_snr_outer, r_safe_inner + 2.0))
+
+
+def resolve_adaptive_cross_tier_radii(
+    m_eff_in: float,
+    r_snr_in: float,
+    max_r_in: float,
+    r_safe_out: float,
+    norm_depth: Tuple[float, float] = (20.0, 22.0),
+    blend_depth: Tuple[float, float] = (24.0, 25.0),
+    pixel_scale: float = 0.11,
+) -> Tuple[float, float, float, float]:
+    """
+    Dynamically derive cross-tier (r_min, r_max, blend_start, blend_end) pixel radii
+    for an adjacent inner -> outer tier pair strictly from (norm_depth, blend_depth),
+    the inner tier's effective magnitude m_eff_in and empirical SNR limit r_snr_in,
+    and the outer tier's unsaturated safe radius r_safe_out.
+    """
+    from romanepsf.profile import get_psf_extension_moffat
+
+    d_n1, d_n2 = float(min(norm_depth[0], norm_depth[1])), float(max(norm_depth[0], norm_depth[1]))
+    d_b1, d_b2 = float(min(blend_depth[0], blend_depth[1])), float(max(blend_depth[0], blend_depth[1]))
+
+    r_n1 = float(get_psf_extension_moffat(m_eff_in, depth=d_n1)) / float(pixel_scale)
+    r_n2 = float(get_psf_extension_moffat(m_eff_in, depth=d_n2)) / float(pixel_scale)
+    r_b1 = float(get_psf_extension_moffat(m_eff_in, depth=d_b1)) / float(pixel_scale)
+    r_b2 = float(get_psf_extension_moffat(m_eff_in, depth=d_b2)) / float(pixel_scale)
+
+    # Hard outer cap: stay inside both inner stamp bounds and inner tier SNR floor
+    cap = float(min(max_r_in * 0.95, r_snr_in))
+    floor_r = float(max(r_safe_out, 2.0))
+    if cap <= floor_r + 3.0:
+        cap = float(min(max_r_in * 0.95, max(floor_r + 4.0, r_snr_in)))
+
+    # Raised-cosine blend annulus: [r(m_eff_in, mu_b1), min(r(m_eff_in, mu_b2), cap)]
+    blend_end = float(min(r_b2, cap))
+    min_blend_width = max(2.0, min(8.0, 0.20 * max(blend_end - floor_r, 4.0)))
+    blend_start = float(min(r_b1, blend_end - min_blend_width))
+    blend_start = max(floor_r, blend_start)
+    if blend_end <= blend_start + 1.0:
+        blend_end = min(max_r_in * 0.95, blend_start + max(2.0, min_blend_width))
+
+    # Cross-tier normalization annulus: mutual high-SNR linear zone outside outer saturation
+    r_min = max(floor_r, r_n2)
+    r_max = min(r_b1, cap)
+    if r_min >= r_max - 1.5:
+        r_min = max(floor_r, r_n1)
+        r_max = min(blend_end, cap)
+    if r_max <= r_min + 1.0:
+        r_min = max(1.0, floor_r)
+        r_max = max(r_min + 2.0, blend_end)
+
+    return float(r_min), float(r_max), float(blend_start), float(blend_end)
+
+
 def assemble_composite_extended_psf(
     tier_stamps: Dict[str, List[StellarStamp]],
     output_size: Optional[int] = None,
@@ -508,8 +776,8 @@ def assemble_composite_extended_psf(
     Build complete 2D composite extended PSF combining Faint, Medium, and Bright tiers.
 
     Integrates:
-    1. Multi-tier outlier-clipped tensor stacking.
-    2. Dual-radius overlap scale factor calibration.
+    1. Multi-tier outlier-clipped (inverse-variance or unweighted) tensor stacking.
+    2. Adaptive surface-brightness & SNR-clamped overlap scale factor calibration.
     3. C^1 smooth raised-cosine annular partition-of-unity stitching.
     4. Non-negative clipping and global unit flux normalization.
 
@@ -520,7 +788,7 @@ def assemble_composite_extended_psf(
     output_size : int, optional
         Final canvas dimension (e.g. 501, 1025, 2049). Defaults to cfg or stacked bright PSF.
     cfg : AssemblySection, dict, or None
-        Configuration parameters for overlap ranges and normalization.
+        Configuration parameters for overlap ranges, surface-brightness depths, and normalization.
     device : str or torch.device, default 'cpu'
         PyTorch device.
 
@@ -536,6 +804,11 @@ def assemble_composite_extended_psf(
     blend_mb_start, blend_mb_end = 30.0, 48.0
     normalize_flux = True
     default_canvas_size = 1025
+    weighting = "unweighted"
+    adaptive_radii = False
+    unified_norm_depth: Optional[Tuple[float, float]] = None
+    unified_blend_depth: Optional[Tuple[float, float]] = None
+    min_snr_cfg: float = 5.0
     fm = None
     mb = None
 
@@ -544,6 +817,17 @@ def assemble_composite_extended_psf(
             default_canvas_size = getattr(cfg, "canvas_size", default_canvas_size)
             stack_sigma = getattr(cfg, "stack_sigma_clip", stack_sigma)
             normalize_flux = getattr(cfg, "normalize_flux", normalize_flux)
+            weighting = str(getattr(cfg, "weighting", "inverse_variance")).lower().strip()
+            adaptive_radii = bool(getattr(cfg, "adaptive_radii", True))
+            nd_top = getattr(cfg, "norm_depth", None)
+            bd_top = getattr(cfg, "blend_depth", None)
+            if nd_top is not None:
+                unified_norm_depth = tuple(float(x) for x in nd_top)
+            if bd_top is not None:
+                unified_blend_depth = tuple(float(x) for x in bd_top)
+            ms_top = getattr(cfg, "min_snr", None)
+            if ms_top is not None and np.isfinite(ms_top):
+                min_snr_cfg = float(ms_top)
             fm = getattr(cfg, "overlap_fm", None)
             if fm is not None:
                 r_fm_min = getattr(fm, "r_min", r_fm_min)
@@ -556,10 +840,23 @@ def assemble_composite_extended_psf(
                 r_mb_max = getattr(mb, "r_max", r_mb_max)
                 blend_mb_start = getattr(mb, "blend_start", blend_mb_start)
                 blend_mb_end = getattr(mb, "blend_end", blend_mb_end)
+            if (
+                (fm is not None and str(getattr(fm, "mode", "auto")).lower() == "pixel")
+                or (mb is not None and str(getattr(mb, "mode", "auto")).lower() == "pixel")
+            ):
+                adaptive_radii = False
         elif isinstance(cfg, dict):
             default_canvas_size = cfg.get("canvas_size", default_canvas_size)
             stack_sigma = cfg.get("stack_sigma_clip", stack_sigma)
             normalize_flux = cfg.get("normalize_flux", normalize_flux)
+            weighting = str(cfg.get("weighting", "unweighted")).lower().strip()
+            adaptive_radii = bool(cfg.get("adaptive_radii", "norm_depth" in cfg and "blend_depth" in cfg))
+            if cfg.get("norm_depth") is not None:
+                unified_norm_depth = tuple(float(x) for x in cfg["norm_depth"])
+            if cfg.get("blend_depth") is not None:
+                unified_blend_depth = tuple(float(x) for x in cfg["blend_depth"])
+            if cfg.get("min_snr") is not None:
+                min_snr_cfg = float(cfg["min_snr"])
             fm = cfg.get("overlap_fm", {})
             r_fm_min = fm.get("r_min", r_fm_min)
             r_fm_max = fm.get("r_max", r_fm_max)
@@ -591,19 +888,22 @@ def assemble_composite_extended_psf(
     pixel_scale = float(getattr(cfg, "pixel_scale", 0.11)) if cfg is not None else 0.11
     rand_seed = int(getattr(cfg, "random_seed", 42)) if cfg is not None else 42
 
-    # 1.5. Normalize stamps within each tier to a random reference star using profile
-    # across radii derived from norm_depth and each star's magnitude
-    norm_depth_fm = getattr(fm, "norm_depth", None) if fm is not None else None
-    if norm_depth_fm is None and isinstance(fm, dict):
-        norm_depth_fm = fm.get("norm_depth", None)
+    # 1.5. Normalize stamps within each tier to deterministic high-SNR reference star
+    norm_depth_fm = unified_norm_depth
     if norm_depth_fm is None:
-        norm_depth_fm = (20.0, 23.0)
+        norm_depth_fm = getattr(fm, "norm_depth", None) if fm is not None else None
+        if norm_depth_fm is None and isinstance(fm, dict):
+            norm_depth_fm = fm.get("norm_depth", None)
+    if norm_depth_fm is None:
+        norm_depth_fm = (20.0, 22.0)
 
-    norm_depth_mb = getattr(mb, "norm_depth", None) if mb is not None else None
-    if norm_depth_mb is None and isinstance(mb, dict):
-        norm_depth_mb = mb.get("norm_depth", None)
+    norm_depth_mb = unified_norm_depth
     if norm_depth_mb is None:
-        norm_depth_mb = (20.0, 23.0)
+        norm_depth_mb = getattr(mb, "norm_depth", None) if mb is not None else None
+        if norm_depth_mb is None and isinstance(mb, dict):
+            norm_depth_mb = mb.get("norm_depth", None)
+    if norm_depth_mb is None:
+        norm_depth_mb = (20.0, 22.0)
 
     if has_f:
         stamps_f = normalize_stamps_within_tier(
@@ -636,62 +936,104 @@ def assemble_composite_extended_psf(
             random_seed=rand_seed + 2,
         )
 
-    # 2. Stack available tiers individually in 2D
-    psf_faint, cov_faint = (
-        stack_tier_stamps_torch(stamps_f, device=device, sigma_clip=stack_sigma)
+    # 2. Stack available tiers individually in 2D with variance propagation
+    psf_faint, cov_faint, var_faint = (
+        stack_tier_stamps_torch(stamps_f, device=device, sigma_clip=stack_sigma, weighting=weighting, return_variance=True)
         if has_f
-        else (None, None)
+        else (None, None, None)
     )
-    psf_medium, cov_medium = (
-        stack_tier_stamps_torch(stamps_m, device=device, sigma_clip=stack_sigma)
+    psf_medium, cov_medium, var_medium = (
+        stack_tier_stamps_torch(stamps_m, device=device, sigma_clip=stack_sigma, weighting=weighting, return_variance=True)
         if has_m
-        else (None, None)
+        else (None, None, None)
     )
-    psf_bright, cov_bright = (
-        stack_tier_stamps_torch(stamps_b, device=device, sigma_clip=stack_sigma)
+    psf_bright, cov_bright, var_bright = (
+        stack_tier_stamps_torch(stamps_b, device=device, sigma_clip=stack_sigma, weighting=weighting, return_variance=True)
         if has_b
-        else (None, None)
+        else (None, None, None)
     )
 
-    # 3. Extract 1D radial profiles strictly with coverage masks (Defect 1 fix)
-    r_f, prof_f = (
-        measure_radial_profile_1d(psf_faint, mask=(cov_faint == 0), device=device, growth_rate=profile_growth_rate)[:2]
+    # 3. Extract 1D radial profiles + errors strictly with coverage masks (Defect 1 fix)
+    r_f, prof_f, err_f = (
+        measure_radial_profile_1d(psf_faint, mask=(cov_faint == 0), device=device, growth_rate=profile_growth_rate)
         if has_f
-        else (None, None)
+        else (None, None, None)
     )
-    r_m, prof_m = (
-        measure_radial_profile_1d(psf_medium, mask=(cov_medium == 0), device=device, growth_rate=profile_growth_rate)[:2]
+    r_m, prof_m, err_m = (
+        measure_radial_profile_1d(psf_medium, mask=(cov_medium == 0), device=device, growth_rate=profile_growth_rate)
         if has_m
-        else (None, None)
+        else (None, None, None)
     )
-    r_b, prof_b = (
-        measure_radial_profile_1d(psf_bright, mask=(cov_bright == 0), device=device, growth_rate=profile_growth_rate)[:2]
+    r_b, prof_b, err_b = (
+        measure_radial_profile_1d(psf_bright, mask=(cov_bright == 0), device=device, growth_rate=profile_growth_rate)
         if has_b
-        else (None, None)
+        else (None, None, None)
     )
 
     max_faint_r = (psf_faint.shape[0] / 2.0) if psf_faint is not None else None
     max_medium_r = (psf_medium.shape[0] / 2.0) if psf_medium is not None else None
 
-    if hasattr(fm, "resolve_radii"):
-        r_fm_min, r_fm_max, blend_fm_start, blend_fm_end = fm.resolve_radii(
-            mag=faint_mag, pixel_scale=pixel_scale, max_stamp_radius=max_faint_r
-        )
-    elif isinstance(fm, dict) and ("norm_depth" in fm or "blend_depth" in fm):
-        from romanepsf.config import OverlapAnnulusConfig
-        r_fm_min, r_fm_max, blend_fm_start, blend_fm_end = OverlapAnnulusConfig(**fm).resolve_radii(
-            mag=faint_mag, pixel_scale=pixel_scale, max_stamp_radius=max_faint_r
-        )
+    m_eff_f = compute_tier_effective_mag(stamps_f, fallback_mag=faint_mag) if has_f else faint_mag
+    m_eff_m = compute_tier_effective_mag(stamps_m, fallback_mag=0.5 * (faint_mag + bright_mag)) if has_m else 0.5 * (faint_mag + bright_mag)
+    m_eff_b = compute_tier_effective_mag(stamps_b, fallback_mag=bright_mag) if has_b else bright_mag
 
-    if hasattr(mb, "resolve_radii"):
-        r_mb_min, r_mb_max, blend_mb_start, blend_mb_end = mb.resolve_radii(
-            mag=bright_mag, pixel_scale=pixel_scale, max_stamp_radius=max_medium_r
-        )
-    elif isinstance(mb, dict) and ("norm_depth" in mb or "blend_depth" in mb):
-        from romanepsf.config import OverlapAnnulusConfig
-        r_mb_min, r_mb_max, blend_mb_start, blend_mb_end = OverlapAnnulusConfig(**mb).resolve_radii(
-            mag=bright_mag, pixel_scale=pixel_scale, max_stamp_radius=max_medium_r
-        )
+    r_safe_f, r_snr_f = (
+        measure_tier_safe_and_snr_radii(psf_faint, cov_faint, var_faint, r_f, prof_f, err_f, min_snr=min_snr_cfg, growth_rate=profile_growth_rate)
+        if has_f
+        else (1.0, 25.0)
+    )
+    r_safe_m, r_snr_m = (
+        measure_tier_safe_and_snr_radii(psf_medium, cov_medium, var_medium, r_m, prof_m, err_m, min_snr=min_snr_cfg, growth_rate=profile_growth_rate)
+        if has_m
+        else (1.0, 80.0)
+    )
+    r_safe_b, r_snr_b = (
+        measure_tier_safe_and_snr_radii(psf_bright, cov_bright, var_bright, r_b, prof_b, err_b, min_snr=min_snr_cfg, growth_rate=profile_growth_rate)
+        if has_b
+        else (1.0, 200.0)
+    )
+
+    if adaptive_radii and unified_norm_depth is not None and unified_blend_depth is not None:
+        if has_f and has_m and max_faint_r is not None:
+            r_fm_min, r_fm_max, blend_fm_start, blend_fm_end = resolve_adaptive_cross_tier_radii(
+                m_eff_in=m_eff_f,
+                r_snr_in=r_snr_f,
+                max_r_in=max_faint_r,
+                r_safe_out=r_safe_m,
+                norm_depth=unified_norm_depth,
+                blend_depth=unified_blend_depth,
+                pixel_scale=pixel_scale,
+            )
+        if has_m and has_b and max_medium_r is not None:
+            r_mb_min, r_mb_max, blend_mb_start, blend_mb_end = resolve_adaptive_cross_tier_radii(
+                m_eff_in=m_eff_m,
+                r_snr_in=r_snr_m,
+                max_r_in=max_medium_r,
+                r_safe_out=r_safe_b,
+                norm_depth=unified_norm_depth,
+                blend_depth=unified_blend_depth,
+                pixel_scale=pixel_scale,
+            )
+    else:
+        if hasattr(fm, "resolve_radii"):
+            r_fm_min, r_fm_max, blend_fm_start, blend_fm_end = fm.resolve_radii(
+                mag=m_eff_f, pixel_scale=pixel_scale, max_stamp_radius=max_faint_r
+            )
+        elif isinstance(fm, dict) and ("norm_depth" in fm or "blend_depth" in fm):
+            from romanepsf.config import OverlapAnnulusConfig
+            r_fm_min, r_fm_max, blend_fm_start, blend_fm_end = OverlapAnnulusConfig(**fm).resolve_radii(
+                mag=m_eff_f, pixel_scale=pixel_scale, max_stamp_radius=max_faint_r
+            )
+
+        if hasattr(mb, "resolve_radii"):
+            r_mb_min, r_mb_max, blend_mb_start, blend_mb_end = mb.resolve_radii(
+                mag=m_eff_m, pixel_scale=pixel_scale, max_stamp_radius=max_medium_r
+            )
+        elif isinstance(mb, dict) and ("norm_depth" in mb or "blend_depth" in mb):
+            from romanepsf.config import OverlapAnnulusConfig
+            r_mb_min, r_mb_max, blend_mb_start, blend_mb_end = OverlapAnnulusConfig(**mb).resolve_radii(
+                mag=m_eff_m, pixel_scale=pixel_scale, max_stamp_radius=max_medium_r
+            )
 
     # Determine final canvas target dimension
     max_avail_sz = max([p.shape[0] for p in [psf_faint, psf_medium, psf_bright] if p is not None])
@@ -758,15 +1100,28 @@ def assemble_composite_extended_psf(
 
     elif has_f and has_b:
         # 2-tier synthesis (Faint + Bright direct)
-        k_fb = determine_overlap_scale_factor_dual(prof_f, prof_b, r_f, r_b, r_min=10.0, r_max=20.0)
+        if adaptive_radii and unified_norm_depth is not None and unified_blend_depth is not None and max_faint_r is not None:
+            r_fb_min, r_fb_max, b_fb_start, b_fb_end = resolve_adaptive_cross_tier_radii(
+                m_eff_in=m_eff_f,
+                r_snr_in=r_snr_f,
+                max_r_in=max_faint_r,
+                r_safe_out=r_safe_b,
+                norm_depth=unified_norm_depth,
+                blend_depth=unified_blend_depth,
+                pixel_scale=pixel_scale,
+            )
+            r_mb_min, r_mb_max, blend_mb_start, blend_mb_end = r_fb_min, r_fb_max, b_fb_start, b_fb_end
+        else:
+            r_fb_min, r_fb_max, b_fb_start, b_fb_end = 10.0, 20.0, 12.0, 22.0
+        k_fb = determine_overlap_scale_factor_dual(prof_f, prof_b, r_f, r_b, r_min=r_fb_min, r_max=r_fb_max)
         psf_bright_scaled = psf_bright * k_fb
         k_mb = k_fb
         bright_canvas = _embed_or_crop_canvas(psf_bright_scaled, target_sz)
         composite_psf_raw = blend_2d_annular_profiles(
             inner_image=psf_faint,
             outer_image=bright_canvas,
-            r_start=12.0,
-            r_end=22.0,
+            r_start=b_fb_start,
+            r_end=b_fb_end,
         )
 
     elif has_f:
@@ -799,10 +1154,24 @@ def assemble_composite_extended_psf(
         "r_fm_max": r_fm_max,
         "r_mb_min": r_mb_min,
         "r_mb_max": r_mb_max,
-        "norm_depth_fm": getattr(fm, "norm_depth", None) if fm else None,
-        "blend_depth_fm": getattr(fm, "blend_depth", None) if fm else None,
-        "norm_depth_mb": getattr(mb, "norm_depth", None) if mb else None,
-        "blend_depth_mb": getattr(mb, "blend_depth", None) if mb else None,
+        "norm_depth": unified_norm_depth,
+        "blend_depth": unified_blend_depth,
+        "min_snr": min_snr_cfg,
+        "weighting": weighting,
+        "adaptive_radii": adaptive_radii,
+        "m_eff_f": m_eff_f if has_f else None,
+        "m_eff_m": m_eff_m if has_m else None,
+        "m_eff_b": m_eff_b if has_b else None,
+        "r_safe_f": r_safe_f if has_f else None,
+        "r_safe_m": r_safe_m if has_m else None,
+        "r_safe_b": r_safe_b if has_b else None,
+        "r_snr_f": r_snr_f if has_f else None,
+        "r_snr_m": r_snr_m if has_m else None,
+        "r_snr_b": r_snr_b if has_b else None,
+        "norm_depth_fm": unified_norm_depth or (getattr(fm, "norm_depth", None) if fm else None),
+        "blend_depth_fm": unified_blend_depth or (getattr(fm, "blend_depth", None) if fm else None),
+        "norm_depth_mb": unified_norm_depth or (getattr(mb, "norm_depth", None) if mb else None),
+        "blend_depth_mb": unified_blend_depth or (getattr(mb, "blend_depth", None) if mb else None),
         "psf_faint": psf_faint,
         "psf_medium": psf_medium,
         "psf_bright": psf_bright,
@@ -811,6 +1180,9 @@ def assemble_composite_extended_psf(
         "cov_faint": cov_faint,
         "cov_medium": cov_medium,
         "cov_bright": cov_bright,
+        "var_faint": var_faint,
+        "var_medium": var_medium,
+        "var_bright": var_bright,
         "r_f": r_f,
         "prof_f": prof_f,
         "r_m": r_m,

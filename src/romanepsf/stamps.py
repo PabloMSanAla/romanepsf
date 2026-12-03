@@ -23,7 +23,14 @@ import numpy as np
 import pandas as pd
 from scipy.ndimage import shift, map_coordinates, uniform_filter
 
-from romanepsf.loader import RomanL2Data, DQ_FLAGS, get_dq_mask, NOMINAL_PIXEL_SCALE
+from romanepsf.loader import (
+    RomanL2Data,
+    DQ_FLAGS,
+    get_dq_mask,
+    NOMINAL_PIXEL_SCALE,
+    MJYSR_SB_ZP_AB,
+    flux_to_surface_brightness_zp,
+)
 from romanepsf.catalog import get_psf_extension_moffat
 from romanepsf.masking import mask_contaminants_with_spikes_protected
 
@@ -44,11 +51,64 @@ class StellarStamp:
     bkg_value: float = 0.0      # Estimated local background subtracted from stamp
     bkg_rms: float = 0.0        # Background RMS uncertainty
     oversample: int = 1         # Subpixel oversampling factor (e.g. 4 for faint/medium)
+    r_sat_px: float = 0.0       # Connected central core saturation radius (px) from DQ
+    snr_blend: float = 0.0      # Empirical annular SNR measured in blend_depth annulus
+    exposure_time: float = 0.0  # Exposure time of source frame (seconds)
+    zp_sb: float = MJYSR_SB_ZP_AB  # Surface brightness AB zero-point of source frame
     debug_info: Optional[Dict[str, Any]] = None
 
 
 # Alias for PROJECT.md contract compatibility
 StampData = StellarStamp
+
+
+def measure_stamp_blend_snr(
+    data: np.ndarray,
+    mask: Optional[np.ndarray],
+    mag: float,
+    bkg_rms: float,
+    blend_depth: Tuple[float, float] = (24.0, 25.0),
+    pixel_scale: float = NOMINAL_PIXEL_SCALE,
+) -> float:
+    """
+    Measure the empirical annular SNR of a background-subtracted stellar stamp
+    across the radial annulus corresponding to blend_depth = (mu_b1, mu_b2).
+
+    SNR_meas = median(flux_valid_in_annulus) / (bkg_rms / sqrt(N_valid))
+    """
+    if data is None or data.size == 0 or not np.isfinite(bkg_rms) or bkg_rms <= 0.0:
+        return 0.0
+
+    ny, nx = data.shape
+    cx, cy = (nx - 1) / 2.0, (ny - 1) / 2.0
+    r_max = min(cx, cy)
+
+    d1, d2 = float(min(blend_depth[0], blend_depth[1])), float(max(blend_depth[0], blend_depth[1]))
+    mag_val = float(mag) if (mag is not None and np.isfinite(mag)) else 15.0
+
+    r_in = float(get_psf_extension_moffat(mag_val, depth=d1)) / float(pixel_scale)
+    r_out = float(get_psf_extension_moffat(mag_val, depth=d2)) / float(pixel_scale)
+
+    r_in = max(1.0, min(r_in, r_max - 1.5))
+    r_out = max(r_in + 1.0, min(r_out, r_max))
+
+    yy, xx = np.indices((ny, nx))
+    r = np.hypot(xx - cx, yy - cy)
+
+    valid = np.isfinite(data) & (r >= r_in) & (r <= r_out)
+    if mask is not None:
+        valid &= (~mask)
+
+    n_valid = int(np.sum(valid))
+    if n_valid < 5:
+        return 0.0
+
+    med_flux = float(np.median(data[valid]))
+    if not np.isfinite(med_flux) or med_flux <= 0.0:
+        return 0.0
+
+    snr = med_flux / (float(bkg_rms) / np.sqrt(float(n_valid)))
+    return float(snr) if np.isfinite(snr) else 0.0
 
 
 def get_adaptive_stamp_size(
@@ -58,29 +118,15 @@ def get_adaptive_stamp_size(
     pixel_scale: float = 0.11,
     faint_size: int = 81,
     medium_size: int = 201,
+    adaptive_all_tiers: bool = False,
+    bkg_outer_depth: float = 31.0,
 ) -> int:
     """
     Calculate an odd-integer postage stamp size tailored to the star's magnitude and tier.
 
-    Parameters
-    ----------
-    mag : float
-        Stellar magnitude (e.g. F146 mag_lambda).
-    tier : str
-        Stellar tier ('bright', 'medium', 'faint').
-    max_size : int, default 1001
-        Maximum allowed stamp dimension for bright stars.
-    pixel_scale : float, default 0.11
-        Pixel scale in arcsec/pixel.
-    faint_size : int, default 81
-        Configurable dimension for faint stars.
-    medium_size : int, default 201
-        Configurable dimension for medium stars.
-
-    Returns
-    -------
-    int
-        Odd integer dimension S such that (S - 1) // 2 is an exact integer index.
+    When adaptive_all_tiers=True (used in adaptive multi-exposure mode), faint and medium
+    stamps also scale dynamically with magnitude so bright unsaturated stars from short
+    exposures are not truncated by a fixed faint_size box.
     """
     t = str(tier).lower().strip()
     if t == "bright":
@@ -88,6 +134,14 @@ def get_adaptive_stamp_size(
         # Allocate 2.2x extension to capture full wings and diffraction spikes
         raw_sz = int(round(ext_arcsec * 2.2 / pixel_scale))
         sz = min(max(raw_sz, 301), max_size)
+    elif adaptive_all_tiers:
+        ext_arcsec = get_psf_extension_moffat(mag, depth=float(bkg_outer_depth))
+        raw_sz = int(round(ext_arcsec * 2.15 / pixel_scale))
+        if t == "medium":
+            sz = min(max(raw_sz, min(medium_size, 151)), max_size)
+        else:  # faint
+            faint_cap = max(medium_size, 251)
+            sz = min(max(raw_sz, faint_size), faint_cap)
     elif t == "medium":
         sz = medium_size
     else:  # faint
@@ -161,7 +215,7 @@ def estimate_stamp_background(
     mask: Optional[np.ndarray] = None,
     mag: Optional[float] = None,
     pixel_scale: float = NOMINAL_PIXEL_SCALE,
-    annulus_depth: Tuple[float, float] = (27.0, 28.0),
+    annulus_depth: Tuple[float, float] = (29.0, 31.0),
     sigma_lower: float = 3.0,
     sigma_upper: float = 2.0,
     maxiters: int = 10,
@@ -410,6 +464,9 @@ def process_star_stamps(
     companion_stars: Optional[pd.DataFrame] = None,
     companion_depth: float = 28.0,
     include_debug_cutouts: bool = False,
+    adaptive_mode: bool = False,
+    blend_depth: Optional[Tuple[float, float]] = None,
+    min_snr: Optional[float] = None,
 ) -> Dict[str, List[StellarStamp]]:
     """
     Extract, mask, recenter, and align postage stamps for isolated stars grouped by tier.
@@ -485,7 +542,7 @@ def process_star_stamps(
     dq_hard_bad = get_dq_mask(l2_data.dq, ["DO_NOT_USE", "DROPOUT"])
     dq_saturated = get_dq_mask(l2_data.dq, ["SATURATED"])
 
-    bkg_depth = (27.0, 28.0)
+    bkg_depth = (29.0, 31.0)
     bkg_sig_upper = 2.0
     bkg_sig_lower = 3.0
     bkg_maxiters = 10
@@ -559,6 +616,7 @@ def process_star_stamps(
                 xg_det, yg_det = cx, cy
 
             # 1. Determine adaptive size
+            bkg_outer = float(max(bkg_depth)) if isinstance(bkg_depth, (list, tuple)) and len(bkg_depth) >= 2 else 31.0
             sz = get_adaptive_stamp_size(
                 mag=mag,
                 tier=tier,
@@ -566,6 +624,8 @@ def process_star_stamps(
                 pixel_scale=pixel_scale,
                 faint_size=faint_size,
                 medium_size=medium_size,
+                adaptive_all_tiers=adaptive_mode,
+                bkg_outer_depth=bkg_outer,
             )
 
             # 2. Extract raw cutouts
@@ -584,8 +644,8 @@ def process_star_stamps(
             half = (sz - 1) // 2
             core_rad = 6.0 if tier == "bright" else 4.0
 
-            if tier == "faint" and faint_core_protect_finite:
-                # Protect core pixels with finite positive flux from being zeroed by DQ bit 1
+            if tier == "faint" and faint_core_protect_finite and (not adaptive_mode):
+                # Legacy mode only: protect core pixels with finite positive flux from DQ bit 1
                 grid_y, grid_x = np.indices((sz, sz))
                 r_core = np.hypot(grid_x - half, grid_y - half)
                 in_core = r_core <= core_rad
@@ -669,6 +729,38 @@ def process_star_stamps(
             sub_dy = cy - iy
             aligned_data, aligned_mask = recenter_and_align_stamp(flux_cutout, mask, (sub_dx, sub_dy))
 
+            # 6.5 Empirical SNR verification in blend_depth annulus
+            eff_blend_depth = tuple(blend_depth) if blend_depth is not None else (24.0, 25.0)
+            snr_blend_meas = measure_stamp_blend_snr(
+                aligned_data,
+                aligned_mask,
+                mag=mag,
+                bkg_rms=bkg_rms,
+                blend_depth=eff_blend_depth,
+                pixel_scale=pixel_scale,
+            )
+            if adaptive_mode and (min_snr is not None) and float(min_snr) > 0.0:
+                if snr_blend_meas < float(min_snr):
+                    logger.debug(
+                        f"Rejecting {tier} star {row.get('source_id')} (mag={mag:.2f}): "
+                        f"measured blend SNR={snr_blend_meas:.2f} < min_snr={min_snr:.2f}"
+                    )
+                    del raw_cutout, flux_cutout, mask, res_map, dq_mask_bool
+                    continue
+
+            r_sat_val = float(row["r_sat_px"]) if ("r_sat_px" in row and pd.notna(row["r_sat_px"])) else 0.0
+            exp_time_val = float(
+                getattr(l2_data, "exposure_time", None)
+                or (l2_data.meta.get("exposure_time", 294.10974) if isinstance(getattr(l2_data, "meta", None), dict) else 294.10974)
+            )
+            zp_sb_val = getattr(l2_data, "zp_sb", None)
+            if zp_sb_val is None or not np.isfinite(zp_sb_val):
+                zp_sb_val = flux_to_surface_brightness_zp(
+                    is_calibrated=bool(getattr(l2_data, "is_calibrated", True)),
+                    zp_ab=float(getattr(l2_data, "zp_ab", 26.836)),
+                    pixel_scale=pixel_scale,
+                )
+
             # Record companion stars within stamp for debug diagnostics & overlay
             stamp_companions = []
             if comps_table is not None and isinstance(comps_table, pd.DataFrame):
@@ -750,6 +842,10 @@ def process_star_stamps(
                 norm_factor=1.0,
                 bkg_value=bkg_val,
                 bkg_rms=bkg_rms,
+                r_sat_px=r_sat_val,
+                snr_blend=snr_blend_meas,
+                exposure_time=exp_time_val,
+                zp_sb=float(zp_sb_val),
                 debug_info=debug_dict,
             )
             stamps_by_tier[tier].append(stamp_obj)
@@ -760,6 +856,7 @@ def process_star_stamps(
 __all__ = [
     "StellarStamp",
     "StampData",
+    "measure_stamp_blend_snr",
     "get_adaptive_stamp_size",
     "extract_cutout",
     "estimate_stamp_background",

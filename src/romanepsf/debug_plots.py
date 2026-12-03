@@ -24,7 +24,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm, Normalize
 from matplotlib.lines import Line2D
-from matplotlib.patches import Circle, Patch, Wedge
+from matplotlib.patches import Circle, Patch, Rectangle, Wedge
 from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 import numpy as np
 
@@ -64,6 +64,220 @@ def convert_to_ab_mag_arcsec2(
         mag_arr = 20.472 - 2.5 * np.log10(flux_mjy)
 
     return mag_arr.astype(np.float32)
+
+
+def generate_debug_figure0_sky_background_boxes(
+    l2_data: Any,
+    output_path: Union[str, Path],
+    box_size: int = 100,
+    n_boxes: int = 20,
+    clip_sigma: float = 2.0,
+    detect_sigma: float = 0.5,
+    erosion_iters: int = 2,
+    dilation_iters: int = 5,
+    exposure_label: Optional[str] = None,
+) -> Path:
+    """
+    Figure 0: Detector-level sky background & noise estimation diagnostic.
+
+    Visualizes the exact morphological source mask (sigma=2 clipped stats -> >0.5 sigma ->
+    3x3 erosion x2 -> 3x3 dilation x5 -> union with DQ mask) and the 20 placed 100x100 px
+    unmasked sky boxes across the full detector, alongside per-box mean and RMS statistics.
+    """
+    from matplotlib.gridspec import GridSpec
+    from romanepsf.loader import estimate_detector_sky_std_boxes, flux_to_surface_brightness_zp
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    sky_bkg, sky_std, sky_box_std, n_used, details = estimate_detector_sky_std_boxes(
+        l2_data.data,
+        dq=getattr(l2_data, "dq", None),
+        box_size=box_size,
+        n_boxes=n_boxes,
+        clip_sigma=clip_sigma,
+        detect_sigma=detect_sigma,
+        erosion_iters=erosion_iters,
+        dilation_iters=dilation_iters,
+        return_details=True,
+    )
+
+    arr = np.asarray(l2_data.data, dtype=np.float32)
+    ny, nx = arr.shape
+    ds = 4 if min(ny, nx) >= 1024 else 1
+
+    # Block-mean downsample image and block-any downsample masks so every masked pixel remains visible
+    if ds > 1:
+        h_ds = (ny // ds) * ds
+        w_ds = (nx // ds) * ds
+        img_ds = np.nanmean(arr[:h_ds, :w_ds].reshape(ny // ds, ds, nx // ds, ds), axis=(1, 3))
+        src_ds = details["src_mask"][:h_ds, :w_ds].reshape(ny // ds, ds, nx // ds, ds).any(axis=(1, 3))
+        dq_ds = details["dq_mask"][:h_ds, :w_ds].reshape(ny // ds, ds, nx // ds, ds).any(axis=(1, 3))
+    else:
+        img_ds = arr
+        src_ds = details["src_mask"]
+        dq_ds = details["dq_mask"]
+
+    med_0 = float(details.get("med_0", sky_bkg))
+    std_0 = float(details.get("std_0", sky_std))
+    vmin = med_0 - 2.0 * max(std_0, 1e-6)
+    vmax = med_0 + 8.0 * max(std_0, 1e-6)
+
+    zp_sb = getattr(l2_data, "zp_sb", None)
+    if zp_sb is None or not np.isfinite(zp_sb):
+        zp_sb = flux_to_surface_brightness_zp(
+            is_calibrated=bool(getattr(l2_data, "is_calibrated", True)),
+            zp_ab=float(getattr(l2_data, "zp_ab", 26.836)),
+            pixel_scale=float(getattr(l2_data, "pixel_scale", 0.11)),
+        )
+    mu_1sig = float(zp_sb - 2.5 * np.log10(max(sky_std, 1e-30)))
+    mu_box = float(zp_sb - 2.5 * np.log10(max(sky_box_std, 1e-30)))
+    det_name = str(getattr(l2_data, "detector", "WFI")).upper()
+    filt_name = str(getattr(l2_data, "filter_name", "F146")).upper()
+    t_exp = float(getattr(l2_data, "exposure_time", 0.0) or 0.0)
+    unit_str = "MJy/sr" if bool(getattr(l2_data, "is_calibrated", True)) else "DN/s"
+
+    fig = plt.figure(figsize=(22.5, 7.2), facecolor="#0e1117")
+    gs = GridSpec(2, 3, width_ratios=[1.15, 1.15, 0.95], height_ratios=[1.0, 1.0], wspace=0.30, hspace=0.34)
+
+    ax_img = fig.add_subplot(gs[:, 0])
+    ax_msk = fig.add_subplot(gs[:, 1])
+    ax_mean = fig.add_subplot(gs[0, 2])
+    ax_std = fig.add_subplot(gs[1, 2])
+
+    extent = [0, nx, 0, ny]
+    cmap = plt.cm.magma.copy()
+    cmap.set_bad(color="#0a0c10")
+
+    # Panel 1: Detector Science Image + 20 Sky Boxes
+    ax_img.set_facecolor("#0a0c10")
+    im = ax_img.imshow(img_ds, origin="lower", extent=extent, cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest")
+    boxes = details.get("boxes", [])
+    for idx_b, b in enumerate(boxes, start=1):
+        rect = Rectangle(
+            (b["x0"], b["y0"]),
+            b["x1"] - b["x0"],
+            b["y1"] - b["y0"],
+            linewidth=1.5,
+            edgecolor="#39ff14",
+            facecolor="none",
+            zorder=5,
+        )
+        ax_img.add_patch(rect)
+        ax_img.text(
+            0.5 * (b["x0"] + b["x1"]),
+            b["y1"] + 25,
+            str(idx_b),
+            color="#39ff14",
+            fontsize=7.5,
+            fontweight="bold",
+            ha="center",
+            va="bottom",
+            zorder=6,
+        )
+    cb = fig.colorbar(im, ax=ax_img, fraction=0.046, pad=0.03)
+    cb.set_label(f"Flux ({unit_str})", color="#e6edf3", fontsize=9)
+    cb.ax.tick_params(colors="#8b949e", labelsize=8)
+    ax_img.set_title(f"1. Detector Image & {len(boxes)} Placed {details['box_size']}×{details['box_size']} Sky Boxes", color="#58a6ff", fontsize=11, fontweight="bold", pad=8)
+    ax_img.set_xlabel("X (px)", color="#e6edf3", fontsize=9)
+    ax_img.set_ylabel("Y (px)", color="#e6edf3", fontsize=9)
+    ax_img.tick_params(colors="#8b949e", labelsize=8)
+    for sp in ax_img.spines.values():
+        sp.set_color("#30363d")
+
+    # Panel 2: Image + Morphological Source Mask (Cyan) + DQ Mask (Green) + Sky Boxes (Yellow)
+    ax_msk.set_facecolor("#0a0c10")
+    ax_msk.imshow(img_ds, origin="lower", extent=extent, cmap="gray", vmin=vmin, vmax=vmax, interpolation="nearest", alpha=0.85)
+    rgba = np.zeros((*src_ds.shape, 4), dtype=np.float32)
+    src_only = src_ds & (~dq_ds)
+    rgba[src_only] = [0.0, 0.88, 1.0, 0.55]   # Cyan: morphological >1sigma source mask
+    rgba[dq_ds] = [0.25, 0.85, 0.35, 0.65]    # Green: DQ / non-finite mask
+    ax_msk.imshow(rgba, origin="lower", extent=extent, interpolation="nearest", zorder=3)
+
+    for idx_b, b in enumerate(boxes, start=1):
+        rect = Rectangle(
+            (b["x0"], b["y0"]),
+            b["x1"] - b["x0"],
+            b["y1"] - b["y0"],
+            linewidth=1.5,
+            edgecolor="#ffd60a",
+            facecolor="none",
+            zorder=5,
+        )
+        ax_msk.add_patch(rect)
+        ax_msk.text(
+            0.5 * (b["x0"] + b["x1"]),
+            b["y1"] + 25,
+            str(idx_b),
+            color="#ffd60a",
+            fontsize=7.5,
+            fontweight="bold",
+            ha="center",
+            va="bottom",
+            zorder=6,
+        )
+
+    src_pct = 100.0 * float(details.get("src_masked_fraction", 0.0))
+    dq_pct = 100.0 * float(details.get("dq_masked_fraction", 0.0))
+    tot_pct = 100.0 * float(details.get("masked_fraction", 0.0))
+    legend_handles = [
+        Patch(facecolor="#00e0ff", alpha=0.65, label=f"Source Mask (>{detect_sigma:g}σ, E{erosion_iters}/D{dilation_iters}): {src_pct:.1f}%"),
+        Patch(facecolor="#40d959", alpha=0.75, label=f"DQ / Bad Pixels: {dq_pct:.1f}%"),
+        Patch(edgecolor="#ffd60a", facecolor="none", linewidth=1.5, label=f"Sky Boxes ({len(boxes)}×{details['box_size']}² px)"),
+    ]
+    ax_msk.legend(handles=legend_handles, loc="lower left", facecolor="#161b22", edgecolor="#30363d", labelcolor="#e6edf3", fontsize=8.0)
+    ax_msk.set_title(f"2. Sky Mask (Total Masked: {tot_pct:.1f}%) & Unmasked Boxes", color="#58a6ff", fontsize=11, fontweight="bold", pad=8)
+    ax_msk.set_xlabel("X (px)", color="#e6edf3", fontsize=9)
+    ax_msk.set_ylabel("Y (px)", color="#e6edf3", fontsize=9)
+    ax_msk.tick_params(colors="#8b949e", labelsize=8)
+    for sp in ax_msk.spines.values():
+        sp.set_color("#30363d")
+
+    # Panel 3a & 3b: Per-Box Means and Per-Box Local Pixel Stds
+    box_ids = np.arange(1, len(boxes) + 1)
+    b_means = np.array([b["mean"] for b in boxes], dtype=float)
+    b_stds = np.array([b["std"] for b in boxes], dtype=float)
+
+    ax_mean.set_facecolor("#161b22")
+    if len(boxes) > 0:
+        ax_mean.plot(box_ids, b_means, "o-", color="#ffd60a", markersize=5, linewidth=1.3, label="Box Clipped Mean")
+        ax_mean.axhline(sky_bkg, color="#ffffff", linestyle="--", linewidth=1.2, label=f"Median={sky_bkg:.5f}")
+        ax_mean.axhspan(sky_bkg - sky_box_std, sky_bkg + sky_box_std, color="#ffd60a", alpha=0.18, label=f"±1σ_box={sky_box_std:.5f} (μ={mu_box:.2f})")
+    ax_mean.set_title("3a. Per-Box Sky Means (std = sky_box_std)", color="#58a6ff", fontsize=10.5, fontweight="bold", pad=6)
+    ax_mean.set_ylabel(f"Box Mean ({unit_str})", color="#e6edf3", fontsize=9)
+    ax_mean.tick_params(colors="#8b949e", labelsize=8)
+    ax_mean.grid(True, color="#30363d", linestyle=":", alpha=0.6)
+    ax_mean.legend(loc="best", facecolor="#161b22", edgecolor="#30363d", labelcolor="#e6edf3", fontsize=7.8)
+    for sp in ax_mean.spines.values():
+        sp.set_color("#30363d")
+
+    ax_std.set_facecolor("#161b22")
+    if len(boxes) > 0:
+        ax_std.plot(box_ids, b_stds, "s-", color="#58a6ff", markersize=5, linewidth=1.3, label="Box Local Pixel RMS")
+        ax_std.axhline(sky_std, color="#39ff14", linestyle="--", linewidth=1.4, label=f"sky_std_val={sky_std:.5f} (μ_1σ={mu_1sig:.2f})")
+    ax_std.set_title("3b. Per-Box Local Pixel RMS (mean = sky_std_val)", color="#58a6ff", fontsize=10.5, fontweight="bold", pad=6)
+    ax_std.set_xlabel("Sky Box Index", color="#e6edf3", fontsize=9)
+    ax_std.set_ylabel(f"Pixel RMS ({unit_str})", color="#e6edf3", fontsize=9)
+    ax_std.tick_params(colors="#8b949e", labelsize=8)
+    ax_std.grid(True, color="#30363d", linestyle=":", alpha=0.6)
+    ax_std.legend(loc="best", facecolor="#161b22", edgecolor="#30363d", labelcolor="#e6edf3", fontsize=7.8)
+    for sp in ax_std.spines.values():
+        sp.set_color("#30363d")
+
+    lbl = f" — {exposure_label}" if exposure_label else ""
+    fig.suptitle(
+        f"Sky Background Mask & Unmasked Box Noise Diagnostic{lbl} | {det_name} {filt_name} (t_exp={t_exp:.1f}s) | "
+        f"sky_std_val={sky_std:.5f} (μ_1σ={mu_1sig:.2f}) | sky_box_std={sky_box_std:.5f} (μ_box={mu_box:.2f})",
+        color="#ffffff",
+        fontsize=12.5,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    fig.savefig(str(output_path), dpi=180, bbox_inches="tight", facecolor=fig.get_facecolor(), edgecolor="none")
+    plt.close(fig)
+    logger.info(f"Generated Sky Background Mask & Boxes Debug Figure: {output_path}")
+    return output_path
 
 
 def generate_debug_figure1_masking_procedure(
@@ -257,7 +471,7 @@ def generate_debug_figure2_apertures_and_profile(
     # Sky background estimation parameters
     bkg_val = float(info.get("bkg_val", 0.0))
     bkg_rms = float(info.get("bkg_rms", 0.0))
-    bkg_depth = info.get("bkg_depth", (27.0, 28.0))
+    bkg_depth = info.get("bkg_depth", (29.0, 31.0))
     d1, d2 = float(bkg_depth[0]), float(bkg_depth[1])
     d_in, d_out = min(d1, d2), max(d1, d2)
 
@@ -1292,7 +1506,7 @@ def generate_all_debug_plots(
             "spike_details": dbg.get("spike_details", None),
             "bkg_val": float(dbg.get("bkg_val", 0.0)),
             "bkg_rms": float(dbg.get("bkg_rms", 0.0)),
-            "bkg_depth": dbg.get("bkg_depth", (27.0, 28.0)),
+            "bkg_depth": dbg.get("bkg_depth", (29.0, 31.0)),
             "bkg_subtracted": dbg.get("bkg_subtracted", True),
         }
 
@@ -1509,6 +1723,7 @@ def generate_all_debug_plots(
 
 __all__ = [
     "convert_to_ab_mag_arcsec2",
+    "generate_debug_figure0_sky_background_boxes",
     "generate_debug_figure1_masking_procedure",
     "generate_debug_figure2_apertures_and_profile",
     "generate_debug_figure3_profile_normalization",

@@ -12,10 +12,15 @@ Handles precomputed and queried catalogs for the Roman Space Telescope WFI:
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional, Tuple, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
-from romanepsf.loader import RomanL2Data, DQ_FLAGS
+from romanepsf.loader import (
+    RomanL2Data,
+    DQ_FLAGS,
+    flux_to_surface_brightness_zp,
+    estimate_detector_sky_std_boxes,
+)
 from scipy import ndimage
 from scipy.optimize import curve_fit
 
@@ -909,3 +914,263 @@ def assign_stellar_tiers(
 
     df_out["tier"] = tiers
     return df_out
+
+
+def measure_core_saturation_radii(
+    l2_data: RomanL2Data,
+    df: pd.DataFrame,
+    search_radius_px: int = 30,
+    core_radius_px: float = 3.0,
+) -> np.ndarray:
+    """
+    Measure the connected central saturation radius (in pixels) for each star in df
+    directly from the exposure's Data Quality (DQ_FLAGS['SATURATED']) array.
+
+    Returns 0.0 when no saturated pixel falls within core_radius_px of the star center,
+    and otherwise returns the maximum radius of the connected saturated core component
+    (ignoring unrelated distant hot/saturated pixels).
+    """
+    n = len(df)
+    if n == 0 or l2_data is None or l2_data.dq is None:
+        return np.zeros(n, dtype=float)
+
+    dq = l2_data.dq
+    ny, nx = dq.shape
+    sat_bit = DQ_FLAGS["SATURATED"]
+
+    xs = pd.to_numeric(df["x"], errors="coerce").to_numpy(dtype=float) if "x" in df.columns else np.full(n, np.nan)
+    ys = pd.to_numeric(df["y"], errors="coerce").to_numpy(dtype=float) if "y" in df.columns else np.full(n, np.nan)
+
+    r_sat = np.zeros(n, dtype=float)
+    r_search = max(int(search_radius_px), int(np.ceil(core_radius_px)) + 2)
+    struct = np.ones((3, 3), dtype=bool)
+
+    for i in range(n):
+        cx, cy = xs[i], ys[i]
+        if not (np.isfinite(cx) and np.isfinite(cy)):
+            continue
+        ix, iy = int(round(cx)), int(round(cy))
+        x0, x1 = max(0, ix - r_search), min(nx, ix + r_search + 1)
+        y0, y1 = max(0, iy - r_search), min(ny, iy + r_search + 1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+
+        patch_sat = (dq[y0:y1, x0:x1] & sat_bit) > 0
+        if not np.any(patch_sat):
+            continue
+
+        yy, xx = np.indices(patch_sat.shape)
+        dist = np.hypot((xx + x0) - cx, (yy + y0) - cy)
+        in_core = dist <= core_radius_px
+
+        if not np.any(patch_sat & in_core):
+            continue
+
+        # Isolate connected saturated component(s) touching the central core
+        labeled, n_comp = ndimage.label(patch_sat, structure=struct)
+        core_labels = np.unique(labeled[in_core & (labeled > 0)])
+        if len(core_labels) == 0:
+            continue
+
+        core_comp = np.isin(labeled, core_labels)
+        r_sat[i] = float(np.max(dist[core_comp]))
+
+    return r_sat
+
+
+def compute_expected_blend_snr(
+    mags: Union[float, np.ndarray, Sequence[float]],
+    mu_1sigma: float,
+    blend_depth: Tuple[float, float] = (24.0, 25.0),
+    pixel_scale: float = 0.11,
+    fill_factor: float = 0.70,
+) -> np.ndarray:
+    """
+    Compute the expected annular SNR at blend_depth = (mu_b1, mu_b2) for stars of
+    given magnitudes in an exposure with 1-sigma per-pixel surface brightness noise mu_1sigma.
+
+    SNR_ann(m) = 10^(-0.4 * (mu_mid - mu_1sigma)) * sqrt(fill_factor * pi * (r_b2^2 - r_b1^2))
+    """
+    mag_arr = np.asarray(mags, dtype=float)
+    d1, d2 = float(min(blend_depth[0], blend_depth[1])), float(max(blend_depth[0], blend_depth[1]))
+    mu_mid = 0.5 * (d1 + d2)
+
+    r_b1 = np.asarray(get_psf_extension_moffat(mag_arr, depth=d1), dtype=float) / float(pixel_scale)
+    r_b2 = np.asarray(get_psf_extension_moffat(mag_arr, depth=d2), dtype=float) / float(pixel_scale)
+
+    n_ann = np.pi * np.maximum(r_b2 ** 2 - r_b1 ** 2, 0.0)
+    snr_pix = 10.0 ** (-0.4 * (mu_mid - float(mu_1sigma)))
+    snr_ann = snr_pix * np.sqrt(max(float(fill_factor), 1e-3) * n_ann)
+    snr_ann = np.where(np.isfinite(mag_arr), snr_ann, 0.0)
+    return snr_ann
+
+
+def assign_stellar_tiers_adaptive(
+    df: pd.DataFrame,
+    l2_data: RomanL2Data,
+    norm_depth: Tuple[float, float] = (20.0, 22.0),
+    blend_depth: Tuple[float, float] = (24.0, 25.0),
+    min_snr: float = 5.0,
+    core_saturation_radius_px: float = 3.0,
+    mag_col: str = "mag_lambda",
+    fill_factor: float = 0.70,
+    prefilter_margin_factor: float = 1.0,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    Dynamically classify stars into 'faint', 'medium', 'bright', or 'reject' for a specific
+    exposure using only (norm_depth, blend_depth, min_snr), the exposure's measured sky noise,
+    and per-star DQ core saturation.
+
+    Physics & Linking Rules:
+    1. Noise floor mu_1sigma is derived from the exposure's measured sky_std_val (20 unmasked
+       100x100 sky boxes after morphological source masking).
+    2. Stars whose expected annular SNR at blend_depth falls below (prefilter_margin_factor * min_snr)
+       are marked 'reject'.
+    3. Remaining stars with zero saturated core pixels (r_sat_px == 0 within core_saturation_radius_px)
+       enter the 'faint' (core) tier — automatically promoting bright unsaturated stars in short exposures.
+    4. Saturated stars (r_sat_px > 0) are partitioned into 'medium' vs 'bright' using the surface
+       brightness step Delta_mu = blend_depth[0] - norm_depth[0] anchored at the exposure's empirical
+       saturation magnitude m_sat_est, while ensuring Medium stars are not saturated across the
+       Faint->Medium overlap radius.
+
+    Returns
+    -------
+    (tiered_df, exposure_tier_info) : Tuple[pd.DataFrame, Dict[str, Any]]
+    """
+    df_out = df.copy()
+    pixel_scale = float(getattr(l2_data, "pixel_scale", 0.11) or 0.11)
+    exposure_time = float(
+        getattr(l2_data, "exposure_time", None)
+        or (l2_data.meta.get("exposure_time", 294.10974) if isinstance(getattr(l2_data, "meta", None), dict) else 294.10974)
+    )
+    zp_sb = getattr(l2_data, "zp_sb", None)
+    if zp_sb is None or not np.isfinite(zp_sb):
+        zp_sb = flux_to_surface_brightness_zp(
+            is_calibrated=bool(getattr(l2_data, "is_calibrated", True)),
+            zp_ab=float(getattr(l2_data, "zp_ab", 26.836)),
+            pixel_scale=pixel_scale,
+        )
+
+    sky_std_val = getattr(l2_data, "sky_std_val", None)
+    sky_box_std = getattr(l2_data, "sky_box_std", None)
+    if sky_std_val is None or not np.isfinite(sky_std_val) or float(sky_std_val) <= 0.0:
+        _, sky_std_val, sky_box_std, _ = estimate_detector_sky_std_boxes(
+            l2_data.data, dq=getattr(l2_data, "dq", None)
+        )
+    sky_std_val = float(sky_std_val)
+    mu_1sigma = float(zp_sb - 2.5 * np.log10(max(sky_std_val, 1e-30)))
+
+    d_n1, d_n2 = float(min(norm_depth[0], norm_depth[1])), float(max(norm_depth[0], norm_depth[1]))
+    d_b1, d_b2 = float(min(blend_depth[0], blend_depth[1])), float(max(blend_depth[0], blend_depth[1]))
+    delta_mu = max(d_b1 - d_n1, 1.0)
+
+    info: Dict[str, Any] = {
+        "exposure_time": exposure_time,
+        "sky_std_val": sky_std_val,
+        "sky_box_std": float(sky_box_std) if sky_box_std is not None else None,
+        "zp_sb": float(zp_sb),
+        "mu_1sigma": mu_1sigma,
+        "delta_mu": delta_mu,
+        "m_sat_est": None,
+        "m_bright_limit": None,
+        "m_faint_max": None,
+        "counts": {"bright": 0, "medium": 0, "faint": 0, "reject": 0},
+    }
+
+    if df_out.empty:
+        df_out["tier"] = []
+        df_out["r_sat_px"] = []
+        df_out["expected_snr_blend"] = []
+        return df_out, info
+
+    effective_mag_col = mag_col if mag_col in df_out.columns else "phot_g_mean_mag"
+    if effective_mag_col not in df_out.columns:
+        mags = np.full(len(df_out), np.nan, dtype=float)
+    else:
+        mags = pd.to_numeric(df_out[effective_mag_col], errors="coerce").to_numpy(dtype=float)
+
+    # 1. Measure core saturation radius per star directly from DQ bitmask
+    r_sat_px = measure_core_saturation_radii(
+        l2_data=l2_data,
+        df=df_out,
+        search_radius_px=40,
+        core_radius_px=core_saturation_radius_px,
+    )
+
+    # 2. Compute expected annular SNR at blend_depth from measured exposure sky noise
+    expected_snr = compute_expected_blend_snr(
+        mags=mags,
+        mu_1sigma=mu_1sigma,
+        blend_depth=(d_b1, d_b2),
+        pixel_scale=pixel_scale,
+        fill_factor=fill_factor,
+    )
+
+    snr_gate = float(min_snr) * float(prefilter_margin_factor)
+    valid_mag = np.isfinite(mags)
+    passes_snr = valid_mag & (expected_snr >= snr_gate)
+
+    # Also ensure faint stars have non-degenerate normalization radius (>= 1.0 px)
+    r_norm_in = np.where(
+        valid_mag,
+        np.asarray(get_psf_extension_moffat(np.where(valid_mag, mags, 15.0), depth=d_n1), dtype=float) / pixel_scale,
+        0.0,
+    )
+    passes_gate = passes_snr & ((r_sat_px > 0.0) | (r_norm_in >= 1.0))
+
+    # 3. Determine empirical exposure saturation anchor m_sat_est
+    unsat_pass = passes_gate & (r_sat_px == 0.0)
+    sat_pass = passes_gate & (r_sat_px > 0.0)
+
+    if np.any(unsat_pass) and np.any(sat_pass):
+        m_unsat_bright = float(np.percentile(mags[unsat_pass], 5))
+        m_sat_faint = float(np.percentile(mags[sat_pass], 95))
+        m_sat_est = 0.5 * (m_unsat_bright + m_sat_faint)
+    elif np.any(unsat_pass):
+        m_sat_est = float(np.min(mags[unsat_pass])) - 0.5
+    elif np.any(sat_pass):
+        # Fallback when no unsaturated stars exist in this exposure
+        m_sat_est = float(15.0 + 2.5 * np.log10(max(exposure_time, 1.0) / 300.0))
+    else:
+        m_sat_est = float(15.0 + 2.5 * np.log10(max(exposure_time, 1.0) / 300.0))
+
+    m_bright_limit = m_sat_est - delta_mu
+
+    # Characteristic Faint->Medium overlap safe radius (Medium should be unsaturated inside FM blend)
+    if np.any(unsat_pass):
+        m_faint_med = float(np.median(mags[unsat_pass]))
+        m_faint_max = float(np.max(mags[unsat_pass]))
+    else:
+        m_faint_med = m_sat_est + 1.5
+        m_faint_max = None
+
+    r_fm_safe = max(
+        float(get_psf_extension_moffat(m_faint_med, depth=d_b1)) / pixel_scale,
+        10.0,
+    )
+
+    tiers = np.full(len(df_out), "reject", dtype=object)
+    tiers[unsat_pass] = "faint"
+
+    medium_mask = sat_pass & (mags >= m_bright_limit) & (r_sat_px < r_fm_safe)
+    bright_mask = sat_pass & (~medium_mask)
+
+    tiers[medium_mask] = "medium"
+    tiers[bright_mask] = "bright"
+
+    df_out["tier"] = tiers
+    df_out["r_sat_px"] = r_sat_px
+    df_out["expected_snr_blend"] = expected_snr
+
+    info["m_sat_est"] = float(m_sat_est)
+    info["m_bright_limit"] = float(m_bright_limit)
+    info["m_faint_max"] = m_faint_max
+    info["r_fm_safe_px"] = float(r_fm_safe)
+    info["counts"] = {
+        "bright": int(np.sum(tiers == "bright")),
+        "medium": int(np.sum(tiers == "medium")),
+        "faint": int(np.sum(tiers == "faint")),
+        "reject": int(np.sum(tiers == "reject")),
+    }
+
+    return df_out, info

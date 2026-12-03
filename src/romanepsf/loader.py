@@ -7,10 +7,13 @@ extracts WCS, science data, error, and data quality (DQ) bitmasks.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import logging
+import os
+import re
 import warnings
 
 import numpy as np
@@ -30,6 +33,225 @@ logger = logging.getLogger("romanepsf.loader")
 ACTIVE_SHAPE: Tuple[int, int] = (4088, 4088)
 NOMINAL_PIXEL_SCALE: float = 0.11  # arcsec/pixel
 NOMINAL_PIXEL_AREA: float = 2.800978e-13  # steradians
+# Surface brightness AB zero-point for calibrated MJy/sr images:
+# -2.5 * log10(1e6 / (3631.0 * 206264.806^2)) = 20.47219... mag/arcsec^2
+MJYSR_SB_ZP_AB: float = float(-2.5 * np.log10(1e6 / (3631.0 * (206264.806 ** 2))))
+
+
+def flux_to_surface_brightness_zp(
+    is_calibrated: bool = True,
+    zp_ab: float = 26.836,
+    pixel_scale: float = NOMINAL_PIXEL_SCALE,
+) -> float:
+    """
+    Compute the surface brightness AB zero-point (mag/arcsec^2) for a Roman L2 image.
+
+    For calibrated MJy/sr images, 1 MJy/sr corresponds to MJYSR_SB_ZP_AB (~20.4722 mag/arcsec^2),
+    independent of pixel scale. For raw DN/s images, ZP_SB = zp_ab + 2.5 * log10(pixel_scale^2).
+    """
+    if is_calibrated:
+        return MJYSR_SB_ZP_AB
+    ps = float(pixel_scale) if (pixel_scale is not None and pixel_scale > 0) else NOMINAL_PIXEL_SCALE
+    return float(zp_ab + 2.5 * np.log10(ps ** 2))
+
+
+def estimate_detector_sky_std_boxes(
+    data: np.ndarray,
+    dq: Optional[np.ndarray] = None,
+    box_size: int = 100,
+    n_boxes: int = 20,
+    clip_sigma: float = 2.0,
+    detect_sigma: float = 0.5,
+    erosion_iters: int = 2,
+    dilation_iters: int = 5,
+    min_valid_fraction: float = 0.80,
+    return_details: bool = False,
+) -> Union[Tuple[float, float, float, int], Tuple[float, float, float, int, Dict[str, Any]]]:
+    """
+    Estimate detector-level sky background and noise using quick morphological source
+    masking and unmasked sky boxes placed across the detector.
+
+    Procedure:
+    1. Initial astropy sigma_clipped_stats with sigma=clip_sigma (2.0) on finite, non-DQ pixels.
+    2. Mask pixels above med_0 + detect_sigma * std_0 (0.5 sigma).
+    3. Morphological 3x3 binary erosion (erosion_iters=2) followed by 3x3 dilation (dilation_iters=5).
+    4. Union with DQ/non-finite effective mask.
+    5. Place up to n_boxes (20) non-overlapping box_size x box_size (100x100 px) unmasked boxes
+       spread across the detector, compute sigma-clipped (mean, std) inside each box, and measure:
+         - sky_box_std = std(box_means)  (100x100 box-to-box background dispersion)
+         - sky_std_val = mean(box_stds)  (local per-pixel sky RMS, immune to large-scale gradients)
+
+    Returns
+    -------
+    (sky_bkg_val, sky_std_val, sky_box_std, n_boxes_used)
+    """
+    from astropy.stats import sigma_clipped_stats
+    from scipy.ndimage import binary_erosion, binary_dilation
+
+    arr = np.asarray(data, dtype=np.float32)
+    ny, nx = arr.shape
+
+    if dq is not None:
+        dq_effective = get_effective_mask(arr, dq)
+    else:
+        dq_effective = ~np.isfinite(arr)
+
+    valid_vals = arr[~dq_effective]
+    if len(valid_vals) == 0:
+        empty_det = {
+            "boxes": [], "box_size": int(box_size), "med_0": 0.0, "std_0": 1.0,
+            "src_mask": np.zeros((ny, nx), dtype=bool),
+            "dq_mask": dq_effective,
+            "combined_mask": dq_effective,
+        }
+        return (0.0, 1.0, 1.0, 0, empty_det) if return_details else (0.0, 1.0, 1.0, 0)
+
+    # Step 1: Initial sigma-clipped stats (sigma=2.0) on subsampled finite non-DQ pixels
+    if len(valid_vals) > 250000:
+        step = max(1, len(valid_vals) // 250000)
+        sample = valid_vals[::step]
+    else:
+        sample = valid_vals
+
+    _, med_0, std_0 = sigma_clipped_stats(sample, sigma=clip_sigma, maxiters=10)
+    med_0 = float(med_0) if np.isfinite(med_0) else float(np.median(sample))
+    std_0 = float(std_0) if (np.isfinite(std_0) and std_0 > 0.0) else float(np.std(sample))
+    if not np.isfinite(std_0) or std_0 <= 0.0:
+        empty_det = {
+            "boxes": [], "box_size": int(box_size), "med_0": med_0, "std_0": 1.0,
+            "src_mask": np.zeros((ny, nx), dtype=bool),
+            "dq_mask": dq_effective,
+            "combined_mask": dq_effective,
+        }
+        return (med_0, 1.0, 1.0, 0, empty_det) if return_details else (med_0, 1.0, 1.0, 0)
+
+    # Step 2: Mask everything above med_0 + 1.0 * std_0
+    src_mask = np.zeros((ny, nx), dtype=bool)
+    src_mask[~dq_effective] = arr[~dq_effective] > (med_0 + detect_sigma * std_0)
+
+    # Step 3: 3x3 erosion (2 iters) then 3x3 dilation (5 iters)
+    kernel = np.ones((3, 3), dtype=bool)
+    if erosion_iters > 0:
+        src_mask = binary_erosion(src_mask, structure=kernel, iterations=erosion_iters)
+    if dilation_iters > 0:
+        src_mask = binary_dilation(src_mask, structure=kernel, iterations=dilation_iters)
+
+    # Step 4: Add DQ flags mask to source mask
+    combined_mask = src_mask | dq_effective
+
+    # Step 5: Place non-overlapping boxes across the image on unmasked regions
+    eff_box = int(box_size)
+    if min(ny, nx) < 2 * eff_box:
+        eff_box = max(8, min(ny, nx) // 4)
+
+    n_rows = ny // eff_box
+    n_cols = nx // eff_box
+
+    box_means: List[float] = []
+    box_counts: List[int] = []
+
+    if n_rows >= 2 and n_cols >= 2 and eff_box >= 4:
+        h_crop = n_rows * eff_box
+        w_crop = n_cols * eff_box
+        mask_crop = combined_mask[:h_crop, :w_crop]
+        data_crop = arr[:h_crop, :w_crop]
+
+        # Count masked pixels per non-overlapping eff_box x eff_box cell in O(N)
+        mask_blocks = mask_crop.reshape(n_rows, eff_box, n_cols, eff_box)
+        masked_counts = mask_blocks.sum(axis=(1, 3))
+        total_box_pix = eff_box * eff_box
+        valid_counts = total_box_pix - masked_counts
+
+        # Prefer completely unmasked boxes (0 masked pixels)
+        clean_coords = np.argwhere(masked_counts == 0)
+        selected_cells: List[Tuple[int, int]] = []
+
+        if len(clean_coords) >= n_boxes:
+            # Spread evenly across all clean boxes spatially
+            pick_idx = np.linspace(0, len(clean_coords) - 1, n_boxes, dtype=int)
+            selected_cells = [(int(clean_coords[i, 0]), int(clean_coords[i, 1])) for i in pick_idx]
+        else:
+            # Take all 100% clean boxes first, then top least-masked cells >= min_valid_fraction
+            selected_cells = [(int(r), int(c)) for r, c in clean_coords]
+            min_pix = int(np.ceil(min_valid_fraction * total_box_pix))
+            partial_mask = (masked_counts > 0) & (valid_counts >= min_pix)
+            partial_coords = np.argwhere(partial_mask)
+            if len(partial_coords) > 0:
+                p_masked = masked_counts[partial_coords[:, 0], partial_coords[:, 1]]
+                order = np.argsort(p_masked, kind="stable")
+                need = n_boxes - len(selected_cells)
+                for idx in order[:need]:
+                    r, c = partial_coords[idx]
+                    selected_cells.append((int(r), int(c)))
+
+        box_stds: List[float] = []
+        box_records: List[Dict[str, Any]] = []
+        for br, bc in selected_cells:
+            y0, y1 = br * eff_box, (br + 1) * eff_box
+            x0, x1 = bc * eff_box, (bc + 1) * eff_box
+            sub_data = data_crop[y0:y1, x0:x1]
+            sub_valid = ~mask_crop[y0:y1, x0:x1]
+            vals = sub_data[sub_valid]
+            n_v = int(len(vals))
+            if n_v >= 10:
+                b_mean, _, b_std = sigma_clipped_stats(vals, sigma=clip_sigma, maxiters=5)
+                if np.isfinite(b_mean) and np.isfinite(b_std) and b_std > 0.0:
+                    box_means.append(float(b_mean))
+                    box_stds.append(float(b_std))
+                    box_counts.append(n_v)
+                    box_records.append({
+                        "y0": int(y0),
+                        "y1": int(y1),
+                        "x0": int(x0),
+                        "x1": int(x1),
+                        "mean": float(b_mean),
+                        "std": float(b_std),
+                        "n_valid": int(n_v),
+                        "n_total": int(eff_box * eff_box),
+                    })
+    else:
+        box_records = []
+
+    details: Dict[str, Any] = {
+        "boxes": box_records,
+        "box_size": int(eff_box),
+        "med_0": float(med_0),
+        "std_0": float(std_0),
+        "masked_fraction": float(np.mean(combined_mask)),
+        "src_masked_fraction": float(np.mean(src_mask)),
+        "dq_masked_fraction": float(np.mean(dq_effective)),
+        "src_mask": src_mask if return_details else None,
+        "dq_mask": dq_effective if return_details else None,
+        "combined_mask": combined_mask if return_details else None,
+    }
+
+    if len(box_means) >= 3:
+        means_arr = np.asarray(box_means, dtype=np.float64)
+        stds_arr = np.asarray(box_stds, dtype=np.float64)
+        sky_bkg_val = float(np.median(means_arr))
+        sky_box_std = float(np.std(means_arr, ddof=1))
+        sky_std_val = float(np.mean(stds_arr))
+        if np.isfinite(sky_std_val) and sky_std_val > 0.0:
+            if not np.isfinite(sky_box_std) or sky_box_std <= 0.0:
+                sky_box_std = sky_std_val / float(np.sqrt(max(np.mean(box_counts), 1.0)))
+            if return_details:
+                return sky_bkg_val, sky_std_val, sky_box_std, len(box_means), details
+            return sky_bkg_val, sky_std_val, sky_box_std, len(box_means)
+
+    # Fallback if too few unmasked boxes (e.g. tiny mock fixture or heavily masked frame)
+    unmasked_vals = arr[~combined_mask]
+    if len(unmasked_vals) >= 10:
+        if len(unmasked_vals) > 250000:
+            step = max(1, len(unmasked_vals) // 250000)
+            unmasked_vals = unmasked_vals[::step]
+        _, med_fb, std_fb = sigma_clipped_stats(unmasked_vals, sigma=clip_sigma, maxiters=10)
+        sky_bkg_val = float(med_fb) if np.isfinite(med_fb) else med_0
+        sky_std_val = float(std_fb) if (np.isfinite(std_fb) and std_fb > 0.0) else std_0
+        res = (sky_bkg_val, sky_std_val, sky_std_val / float(max(eff_box, 1)), len(box_means))
+        return (*res, details) if return_details else res
+
+    res = (med_0, std_0, std_0 / float(max(eff_box, 1)), len(box_means))
+    return (*res, details) if return_details else res
 
 # Roman Data Quality bit flags (matching roman_datamodels.dqflags.pixel)
 DQ_FLAGS: Dict[str, int] = {
@@ -74,7 +296,11 @@ class RomanL2Data:
     sky_bkg: Optional[np.ndarray] = None      # Deprecated: None to save memory (no big array)
     sky_std: Optional[np.ndarray] = None      # Deprecated: None to save memory (no big array)
     sky_bkg_val: Optional[float] = None       # Robust median scalar sky background
-    sky_std_val: Optional[Union[float, int]] = None       # Robust median scalar sky noise std
+    sky_std_val: Optional[Union[float, int]] = None       # Effective per-pixel sky noise std (sqrt(N_box) * sky_box_std)
+    sky_box_std: Optional[float] = None       # Raw std across 100x100 px unmasked sky box means
+    exposure_time: float = 294.10974          # Exposure time in seconds
+    zp_sb: float = MJYSR_SB_ZP_AB             # Surface brightness AB zero-point (mag/arcsec^2)
+    mu_1sigma: Optional[float] = None         # 1-sigma effective per-pixel SB noise floor (mag/arcsec^2)
 
     def __post_init__(self) -> None:
         if self.data is not None:
@@ -226,14 +452,124 @@ def get_effective_mask(
     return bad_dq | non_finite
 
 
-def _extract_detector_name(dm_or_path: Any, path: Path) -> str:
+# Per-process cache for authenticated astroquery.mast.MastMissions clients
+_MAST_CLIENT_CACHE: Dict[Tuple[int, Optional[str]], Any] = {}
+
+# Pattern matching Roman MAST/Nexus product URIs such as:
+#   r0106001001001004001_0018_wfi17_f146/r0106001001001004001_0018_wfi17_f146_cal.asdf
+_ROMAN_MAST_URI_RE = re.compile(r"^r\d{5,}[^/\s]*/[^/\s]+\.asdf$", re.IGNORECASE)
+
+
+def is_mast_uri(source: Union[str, Path]) -> bool:
+    """
+    Determine whether an input source string represents a Roman MAST/Nexus URI
+    rather than a local filesystem path.
+    """
+    if source is None:
+        return False
+    s = str(source).strip()
+    if not s:
+        return False
+    # Explicitly prefixed remote URIs
+    if s.startswith(("mast:", "s3://", "http://", "https://")):
+        return True
+    # Existing local file always wins
+    try:
+        if Path(s).is_file():
+            return False
+    except OSError:
+        pass
+    # Roman Nexus relative product URI (e.g. 'r01060..._wfi17_f146/r01060..._cal.asdf')
+    if _ROMAN_MAST_URI_RE.match(s):
+        return True
+    return False
+
+
+def get_source_name(source: Union[str, Path]) -> str:
+    """Return the filename component of either a local path or a MAST/Nexus URI."""
+    s = str(source).strip().rstrip("/")
+    return s.rsplit("/", 1)[-1] if "/" in s else Path(s).name
+
+
+def get_source_stem(source: Union[str, Path]) -> str:
+    """Return the filename stem (without extension) of either a local path or a MAST/Nexus URI."""
+    return Path(get_source_name(source)).stem
+
+
+def resolve_mast_token(token: Optional[str] = None) -> Optional[str]:
+    """
+    Resolve MAST API authentication token from explicit argument/config first,
+    falling back to the MAST_API_TOKEN environment variable.
+    """
+    if token is not None and str(token).strip() and str(token).strip().lower() not in ("none", "null"):
+        return str(token).strip()
+    env_tok = os.environ.get("MAST_API_TOKEN", "").strip()
+    return env_tok if env_tok else None
+
+
+def get_mast_missions_client(token: Optional[str] = None) -> Any:
+    """
+    Create (or retrieve cached per-process) authenticated astroquery.mast.MastMissions
+    client for Roman data streaming on the Nexus platform.
+    """
+    resolved_token = resolve_mast_token(token)
+    cache_key = (os.getpid(), resolved_token)
+    if cache_key in _MAST_CLIENT_CACHE:
+        return _MAST_CLIENT_CACHE[cache_key]
+
+    try:
+        from astroquery.mast import MastMissions
+    except ImportError as exc:
+        raise ImportError(
+            "astroquery>=0.4.7 with astroquery.mast.MastMissions is required to stream "
+            "Roman Nexus URIs. Install with: pip install astroquery"
+        ) from exc
+
+    if resolved_token:
+        os.environ["MAST_API_TOKEN"] = resolved_token
+
+    missions = MastMissions(mission="roman")
+    if resolved_token:
+        missions.login(token=resolved_token)
+
+    _MAST_CLIENT_CACHE[cache_key] = missions
+    return missions
+
+
+@contextmanager
+def open_roman_datamodel(
+    source: Union[str, Path],
+    mast_token: Optional[str] = None,
+    is_uri: Optional[bool] = None,
+) -> Iterator[Any]:
+    """
+    Context manager opening a Roman Level 2 datamodel from either a local ASDF file
+    or a Roman Nexus / MAST URI via MastMissions.get_product(uri=...).
+    """
+    use_uri = is_mast_uri(source) if is_uri is None else bool(is_uri)
+    if use_uri:
+        uri_str = str(source).strip()
+        missions = get_mast_missions_client(token=mast_token)
+        logger.debug("Streaming Roman L2 product from MAST/Nexus URI: %s", uri_str)
+        product = missions.get_product(uri=uri_str)
+        with rdm.open(product) as dm:
+            yield dm
+    else:
+        path = Path(source)
+        if not path.is_file():
+            raise FileNotFoundError(f"ASDF file not found: {source}")
+        with rdm.open(str(path)) as dm:
+            yield dm
+
+
+def _extract_detector_name(dm_or_path: Any, path_or_uri: Union[str, Path]) -> str:
     """Extract standard detector string (e.g. 'WFI01')."""
     if hasattr(dm_or_path, "meta") and hasattr(dm_or_path.meta, "instrument"):
         det = getattr(dm_or_path.meta.instrument, "detector", None)
         if det:
             return str(det).upper()
 
-    stem_lower = path.stem.lower()
+    stem_lower = get_source_stem(path_or_uri).lower()
     for i in range(1, 19):
         pattern = f"wfi{i:02d}"
         if pattern in stem_lower:
@@ -248,48 +584,35 @@ def load_l2_image(
     validate_shape: bool = True,
     subtract_sky: bool = False,
     device: Optional[str] = "auto",
+    mast_token: Optional[str] = None,
+    is_uri: Optional[bool] = None,
 ) -> RomanL2Data:
     """
-    Load and calibrate a Roman Level 2 ASDF image.
-
-    Runs NoiseChisel to measure the smooth sky background and sky noise std once across
-    the detector, subtracts the sky background from the data array, and stores only
-    the scalar values (sky_bkg_val and sky_std_val) to avoid storing large arrays.
+    Load and calibrate a Roman Level 2 ASDF image from either a local file path
+    or a Roman Nexus / MAST URI.
 
     Parameters
     ----------
     asdf_path : str or Path
-        Path to the Level 2 ASDF file.
+        Local path to a Level 2 ASDF file, or a Roman Nexus / MAST URI string
+        (e.g. 'r0106001001001004001_0018_wfi17_f146/r0106001001001004001_0018_wfi17_f146_cal.asdf').
     calibrate : bool, default True
         If True, multiplies raw count rates (DN/s) by the photometric conversion
         factor (conversion_megajanskys) to obtain calibrated surface brightness (MJy/sr).
     validate_shape : bool, default True
         If True, validates that active array shape is (4088, 4088).
-    subtract_sky : bool, default True
-        If True and calibrate is True, runs NoiseChisel, subtracts the 2D sky from
-        data, and populates scalar sky_bkg_val and sky_std_val.
+    subtract_sky : bool, default False
+        If True and calibrate is True, subtracts the scalar sky background from data.
     device : str, default 'auto'
-        Execution device for NoiseChisel ('auto', 'cpu', 'cuda').
-
-    Returns
-    -------
-    RomanL2Data
-        Dataclass containing data array (sky-subtracted), WCS, calibrated metadata,
-        and scalar sky_bkg_val and sky_std_val.
-
-    Raises
-    ------
-    FileNotFoundError
-        If asdf_path does not exist.
-    ValueError
-        If array shape does not match (4088, 4088) when validate_shape is True.
+        Execution device ('auto', 'cpu', 'cuda').
+    mast_token : str, optional
+        MAST API token for streaming Nexus URIs (falls back to MAST_API_TOKEN env var).
+    is_uri : bool, optional
+        Explicitly force URI streaming (True) or local file loading (False).
+        If None, auto-detects via is_mast_uri().
     """
-    path = Path(asdf_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"ASDF file not found: {asdf_path}")
-
-    # Use roman_datamodels to open
-    with rdm.open(str(path)) as dm:
+    # Open via local file or MAST/Nexus URI stream
+    with open_roman_datamodel(asdf_path, mast_token=mast_token, is_uri=is_uri) as dm:
         # Extract science arrays
         raw_data = np.asarray(dm.data, dtype=np.float32)
         if validate_shape and raw_data.shape != ACTIVE_SHAPE:
@@ -317,7 +640,7 @@ def load_l2_image(
         wcs = getattr(dm.meta, "wcs", None)
 
         # Detector and filter information
-        detector = _extract_detector_name(dm, path)
+        detector = _extract_detector_name(dm, asdf_path)
         inst_meta = getattr(dm.meta, "instrument", None)
         filter_name = getattr(inst_meta, "optical_element", "F146") if inst_meta else "F146"
 
@@ -384,41 +707,53 @@ def load_l2_image(
 
         sky_bkg_val: Optional[float] = None
         sky_std_val: Optional[float] = None
+        sky_box_std: Optional[float] = None
+        n_sky_boxes: int = 0
 
-        # Background estimation & optional detector-level subtraction
-        if subtract_sky and calibrate:
-            try:
-                from astropy.stats import sigma_clipped_stats
-
-                dq_effective = get_effective_mask(cal_data, dq)
-                valid = cal_data[np.isfinite(cal_data) & (~dq_effective)]
-                if len(valid) > 0:
-                    sample = valid if len(valid) <= 100000 else np.random.choice(valid, size=100000, replace=False)
-                    _, med, std = sigma_clipped_stats(sample, sigma_lower=3.0, sigma_upper=2.0, maxiters=10)
-                    sky_bkg_val = float(med) if np.isfinite(med) else 0.0
-                    sky_std_val = float(std) if (np.isfinite(std) and std > 0.0) else 1.0
-                else:
-                    sky_bkg_val = 0.0
-                    sky_std_val = 1.0
-
+        # Always compute detector-level sky noise via quick morphological masking + 20 100x100 sky boxes
+        try:
+            sky_bkg_val, sky_std_val, sky_box_std, n_sky_boxes = estimate_detector_sky_std_boxes(
+                cal_data,
+                dq=dq,
+                box_size=100,
+                n_boxes=20,
+                clip_sigma=2.0,
+                detect_sigma=0.5,
+                erosion_iters=2,
+                dilation_iters=5,
+            )
+            if subtract_sky and calibrate:
                 cal_data = (cal_data - sky_bkg_val).astype(np.float32)
                 logger.info(
                     f"Subtracted detector sky background ({sky_bkg_val:.5f} MJy/sr), "
-                    f"sky std: {sky_std_val:.5f}"
+                    f"sky_std_val={sky_std_val:.5f} (sky_box_std={sky_box_std:.6f}, {n_sky_boxes} boxes)"
                 )
-            except Exception as exc:
-                logger.warning(
-                    f"Sky estimation during load_l2_image failed: {exc}. "
-                    "Skipping sky subtraction."
-                )
-                sky_bkg_val = 0.0
-                sky_std_val = 1.0
+        except Exception as exc:
+            logger.warning(
+                f"Sky box noise estimation during load_l2_image failed: {exc}. "
+                "Using fallback defaults."
+            )
+            sky_bkg_val = 0.0
+            sky_std_val = 1.0
+            sky_box_std = 0.01
+
+        zp_sb = flux_to_surface_brightness_zp(
+            is_calibrated=calibrate,
+            zp_ab=zp_ab,
+            pixel_scale=pixel_scale,
+        )
+        mu_1sigma: Optional[float] = (
+            float(zp_sb - 2.5 * np.log10(sky_std_val))
+            if (sky_std_val is not None and np.isfinite(sky_std_val) and sky_std_val > 0.0)
+            else None
+        )
+        exposure_time = float(getattr(getattr(dm.meta, "exposure", None), "exposure_time", 294.10974))
 
         # Compile metadata dictionary
         meta_dict: Dict[str, Any] = {
             "detector": detector,
             "filter": filter_name,
-            "exposure_time": getattr(getattr(dm.meta, "exposure", None), "exposure_time", 294.10974),
+            "exposure_time": exposure_time,
             "roll_ref": getattr(wcsinfo_meta, "roll_ref", pa_aperture) if wcsinfo_meta else pa_aperture,
             "v3yangle": getattr(wcsinfo_meta, "v3yangle", -60.0) if wcsinfo_meta else -60.0,
             "vparity": getattr(wcsinfo_meta, "vparity", -1) if wcsinfo_meta else -1,
@@ -426,9 +761,13 @@ def load_l2_image(
             "conversion_megajanskys": conv_factor,
             "pixel_area": pixel_area,
             "zp_ab": zp_ab,
+            "zp_sb": zp_sb,
             "pixel_scale": pixel_scale,
             "sky_bkg_val": sky_bkg_val,
             "sky_std_val": sky_std_val,
+            "sky_box_std": sky_box_std,
+            "n_sky_boxes": n_sky_boxes,
+            "mu_1sigma": mu_1sigma,
         }
 
     return RomanL2Data(
@@ -451,4 +790,8 @@ def load_l2_image(
         sky_std=None,
         sky_bkg_val=sky_bkg_val,
         sky_std_val=sky_std_val,
+        sky_box_std=sky_box_std,
+        exposure_time=exposure_time,
+        zp_sb=zp_sb,
+        mu_1sigma=mu_1sigma,
     )

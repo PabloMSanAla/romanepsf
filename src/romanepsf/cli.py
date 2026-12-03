@@ -18,7 +18,7 @@ import os
 import logging
 import warnings
 from pathlib import Path
-from typing import Optional, List
+from typing import Optional, List, Sequence, Tuple, Union
 import click
 
 # Suppress harmless ASDF package version warnings when reading newer extension schemas
@@ -148,13 +148,69 @@ def cli(
     ctx.obj["verbose"] = verbose
 
 
+def _resolve_uri_inputs(
+    uris: Sequence[str],
+    uri_list: Optional[Path],
+    cfg: Config,
+) -> Optional[Union[Path, List[str]]]:
+    """
+    Resolve MAST/Nexus URI inputs from CLI flags (--uri, --uri-list) and config
+    (cfg.data.uris, cfg.data.uri_list).
+    """
+    collected: List[str] = []
+    for raw in uris or ():
+        for part in str(raw).split(","):
+            s = part.strip()
+            if s:
+                collected.append(s)
+
+    if uri_list is not None:
+        cfg.data.uri_list = uri_list
+
+    if collected:
+        cfg.data.uris = collected
+
+    if cfg.data.uri_list is not None and collected:
+        # Merge URI list file + explicit --uri entries
+        with open(cfg.data.uri_list, "r", encoding="utf-8") as f_obj:
+            file_uris = [ln.strip() for ln in f_obj if ln.strip() and not ln.strip().startswith("#")]
+        return file_uris + collected
+
+    if collected:
+        return collected
+    if cfg.data.uri_list is not None:
+        return cfg.data.uri_list
+    if getattr(cfg.data, "uris", None):
+        return list(cfg.data.uris)
+    return None
+
+
 @cli.command("run", help="Execute complete end-to-end ePSF measurement pipeline across all 18 detectors or batch SCA mode.")
 @click.option(
     "--file-list",
     "-fl",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
-    help="Text file listing input Level 2 ASDF detector files (activates batch SCA pipeline).",
+    help="Text file listing input Level 2 ASDF detector files or Nexus URIs (activates batch SCA pipeline).",
+)
+@click.option(
+    "--uri-list",
+    "-ul",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Text file listing Roman Nexus/MAST URIs (one per line, activates batch SCA pipeline).",
+)
+@click.option(
+    "--uri",
+    "-u",
+    "uris",
+    multiple=True,
+    help="Roman Nexus/MAST URI(s) to stream (repeatable or comma-separated, e.g. 'r01060.../r01060..._cal.asdf').",
+)
+@click.option(
+    "--mast-token",
+    default=None,
+    help="MAST API token for Roman Nexus streaming (overrides config data.mast_api_token and MAST_API_TOKEN env var).",
 )
 @click.option(
     "--sca",
@@ -242,6 +298,9 @@ def cli(
 def run_command(
     ctx: click.Context,
     file_list: Optional[Path],
+    uri_list: Optional[Path],
+    uris: Tuple[str, ...],
+    mast_token: Optional[str],
     sca: Optional[str],
     input_dir: Optional[Path],
     catalog: Optional[Path],
@@ -255,7 +314,7 @@ def run_command(
     debug_stars: Optional[int] = None,
     prefetch_only: bool = False,
 ):
-    """Execute complete end-to-end ePSF pipeline across all designated detectors or file list."""
+    """Execute complete end-to-end ePSF pipeline across all designated detectors, file list, or Nexus URIs."""
     if sub_config is not None:
         cfg = load_config(sub_config)
         ctx.obj["config"] = cfg
@@ -266,6 +325,10 @@ def run_command(
 
     if file_list is not None:
         cfg.data.file_list = file_list
+    if mast_token is not None:
+        cfg.data.mast_api_token = mast_token
+    uri_source = _resolve_uri_inputs(uris, uri_list, cfg)
+    batch_source = uri_source if uri_source is not None else cfg.data.file_list
     if sca is not None:
         cfg.data.sca = sca
     if cache_dir is not None:
@@ -308,7 +371,7 @@ def run_command(
     if prefetch_only:
         from romanepsf.pipeline import prefetch_gaia_for_files
 
-        target_source = cfg.data.file_list if cfg.data.file_list is not None else (input_dir or cfg.data.detectors_dir)
+        target_source = batch_source if batch_source is not None else (input_dir or cfg.data.detectors_dir)
         if sca == "all":
             target_sca = None
         else:
@@ -338,18 +401,18 @@ def run_command(
             param_hint="--sca",
         )
 
-    # If file list is specified, run the high-throughput batch SCA pipeline
-    if cfg.data.file_list is not None:
-        target_sca = normalize_sca_id(cfg.data.sca or (cfg.data.detectors[0] if cfg.data.detectors else "wfi01"))
+    # If file list or Nexus URI(s) are specified, run the high-throughput batch SCA pipeline
+    if batch_source is not None:
+        target_sca = normalize_sca_id(cfg.data.sca) if cfg.data.sca else None
         logger.info(
-            f"Executing High-Throughput Batch SCA Pipeline for {target_sca.upper()} "
-            f"using file list: {cfg.data.file_list}"
+            f"Executing High-Throughput Batch SCA Pipeline for {(target_sca.upper() if target_sca else 'AUTO-SCA')} "
+            f"using {'Nexus URI source' if uri_source is not None else f'file list: {cfg.data.file_list}'}"
         )
         try:
             from romanepsf.pipeline import run_sca_batch_pipeline
 
             outputs = run_sca_batch_pipeline(
-                files=cfg.data.file_list,
+                files=batch_source,
                 sca_id=target_sca,
                 cfg=cfg,
                 output_dir=cfg.data.output_dir,
@@ -389,8 +452,27 @@ def run_command(
     "--file-list",
     "-fl",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    required=True,
-    help="Text file listing paths to Level 2 ASDF detector files (one per line).",
+    default=None,
+    help="Text file listing paths or Nexus URIs to Level 2 ASDF detector files (one per line).",
+)
+@click.option(
+    "--uri-list",
+    "-ul",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Text file listing Roman Nexus/MAST URIs (one per line).",
+)
+@click.option(
+    "--uri",
+    "-u",
+    "uris",
+    multiple=True,
+    help="Roman Nexus/MAST URI(s) to stream (repeatable or comma-separated).",
+)
+@click.option(
+    "--mast-token",
+    default=None,
+    help="MAST API token for Roman Nexus streaming (overrides config and MAST_API_TOKEN env var).",
 )
 @click.option(
     "--sca",
@@ -465,7 +547,10 @@ def run_command(
 @click.pass_context
 def batch_command(
     ctx: click.Context,
-    file_list: Path,
+    file_list: Optional[Path],
+    uri_list: Optional[Path],
+    uris: Tuple[str, ...],
+    mast_token: Optional[str],
     sca: Optional[str],
     sub_config: Optional[Path],
     catalog: Optional[Path],
@@ -486,7 +571,14 @@ def batch_command(
 
     logger: logging.Logger = ctx.obj["logger"]
 
-    cfg.data.file_list = file_list
+    if file_list is not None:
+        cfg.data.file_list = file_list
+    if mast_token is not None:
+        cfg.data.mast_api_token = mast_token
+    uri_source = _resolve_uri_inputs(uris, uri_list, cfg)
+    batch_source = uri_source if uri_source is not None else cfg.data.file_list
+    if batch_source is None:
+        raise click.UsageError("Must provide --file-list, --uri-list, or --uri (or set data.uri_list / data.uris in config).")
     if sca is not None:
         cfg.data.sca = sca
     if cache_dir is not None:
@@ -522,11 +614,11 @@ def batch_command(
         else:
             target_sca = normalize_sca_id(sca or cfg.data.sca) if (sca or cfg.data.sca) else None
         logger.info(
-            f"Executing Gaia prefetch-only across file list: {file_list} "
+            f"Executing Gaia prefetch-only across input source: {batch_source} "
             + (f"for SCA: {target_sca.upper()}" if target_sca else "across all SCAs")
         )
         summary = prefetch_gaia_for_files(
-            files=file_list,
+            files=batch_source,
             sca_id=target_sca,
             cfg=cfg,
             gaia_cache_dir=cfg.data.gaia_cache_dir,
@@ -539,19 +631,20 @@ def batch_command(
         )
         return
 
-    target_sca = normalize_sca_id(cfg.data.sca or (cfg.data.detectors[0] if cfg.data.detectors else "wfi01"))
-    cfg.data.sca = target_sca
-    cfg.data.detectors = [target_sca]
+    target_sca = normalize_sca_id(cfg.data.sca) if cfg.data.sca else None
+    if target_sca is not None:
+        cfg.data.sca = target_sca
+        cfg.data.detectors = [target_sca]
     logger.info(
-        f"Starting Batch SCA Pipeline for {target_sca.upper()} "
-        f"across file list: {file_list} with {cfg.environment.num_workers} workers"
+        f"Starting Batch SCA Pipeline for {(target_sca.upper() if target_sca else 'AUTO-SCA')} "
+        f"with {cfg.environment.num_workers} workers"
     )
 
     try:
         from romanepsf.pipeline import run_sca_batch_pipeline
 
         outputs = run_sca_batch_pipeline(
-            files=file_list,
+            files=batch_source,
             sca_id=target_sca,
             cfg=cfg,
             output_dir=cfg.data.output_dir,
@@ -581,7 +674,26 @@ cli.add_command(batch_command, name="batch-run")
     "-fl",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
-    help="Text file listing input Level 2 ASDF detector files.",
+    help="Text file listing input Level 2 ASDF detector files or Nexus URIs.",
+)
+@click.option(
+    "--uri-list",
+    "-ul",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Text file listing Roman Nexus/MAST URIs (one per line).",
+)
+@click.option(
+    "--uri",
+    "-u",
+    "uris",
+    multiple=True,
+    help="Roman Nexus/MAST URI(s) to scan (repeatable or comma-separated).",
+)
+@click.option(
+    "--mast-token",
+    default=None,
+    help="MAST API token for Roman Nexus streaming (overrides config and MAST_API_TOKEN env var).",
 )
 @click.option(
     "--input-dir",
@@ -629,6 +741,9 @@ cli.add_command(batch_command, name="batch-run")
 def prefetch_gaia_command(
     ctx: click.Context,
     file_list: Optional[Path],
+    uri_list: Optional[Path],
+    uris: Tuple[str, ...],
+    mast_token: Optional[str],
     input_dir: Optional[Path],
     sca: Optional[str],
     cache_dir: Optional[Path],
@@ -636,7 +751,7 @@ def prefetch_gaia_command(
     sub_config: Optional[Path],
     delay: float,
 ):
-    """Scan celestial footprints across files and prefetch missing Gaia HEALPix tiles."""
+    """Scan celestial footprints across files or Nexus URIs and prefetch missing Gaia HEALPix tiles."""
     if sub_config is not None:
         cfg = load_config(sub_config)
         ctx.obj["config"] = cfg
@@ -647,12 +762,15 @@ def prefetch_gaia_command(
 
     if file_list is not None:
         cfg.data.file_list = file_list
+    if mast_token is not None:
+        cfg.data.mast_api_token = mast_token
     if cache_dir is not None:
         cfg.data.gaia_cache_dir = cache_dir
     if catalog is not None:
         cfg.data.catalog_path = catalog
 
-    target_source = cfg.data.file_list if cfg.data.file_list is not None else (input_dir or cfg.data.detectors_dir)
+    uri_source = _resolve_uri_inputs(uris, uri_list, cfg)
+    target_source = uri_source if uri_source is not None else (cfg.data.file_list if cfg.data.file_list is not None else (input_dir or cfg.data.detectors_dir))
 
     try:
         from romanepsf.pipeline import prefetch_gaia_for_files
@@ -702,6 +820,18 @@ cli.add_command(prefetch_gaia_command, name="prefetch")
     help="Path to input Level 2 ASDF image file.",
 )
 @click.option(
+    "--uri",
+    "-u",
+    "uri",
+    default=None,
+    help="Roman Nexus/MAST URI to stream instead of a local --asdf file.",
+)
+@click.option(
+    "--mast-token",
+    default=None,
+    help="MAST API token for Roman Nexus streaming (overrides config and MAST_API_TOKEN env var).",
+)
+@click.option(
     "--catalog",
     "catalog_path",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
@@ -735,6 +865,8 @@ def single_command(
     ctx: click.Context,
     detector: str,
     asdf_path: Optional[Path],
+    uri: Optional[str],
+    mast_token: Optional[str],
     catalog_path: Optional[Path],
     sub_config: Optional[Path],
     canvas_size: Optional[int],
@@ -749,6 +881,8 @@ def single_command(
     logger: logging.Logger = ctx.obj["logger"]
 
     cfg.data.detectors = [detector.lower()]
+    if mast_token is not None:
+        cfg.data.mast_api_token = mast_token
     if canvas_size is not None:
         if canvas_size > 0 and canvas_size % 2 == 0:
             logger.warning(
@@ -762,6 +896,8 @@ def single_command(
         cfg.data.detectors_dir = asdf_path.parent
     if catalog_path is not None:
         cfg.data.catalog_path = catalog_path
+
+    input_source = uri if uri is not None else asdf_path
 
     try:
         cfg.validate()
@@ -777,7 +913,7 @@ def single_command(
         outputs = run_single_detector(
             cfg,
             detector=detector.lower(),
-            asdf_path=asdf_path,
+            asdf_path=input_source,
             catalog_path=catalog_path,
             output_dir=output_dir,
             canvas_size=canvas_size,
