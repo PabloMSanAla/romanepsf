@@ -934,22 +934,39 @@ def measure_core_saturation_radii(
     df: pd.DataFrame,
     search_radius_px: int = 30,
     core_radius_px: float = 3.0,
+    dq_flags: Optional[Sequence[str]] = None,
 ) -> np.ndarray:
     """
-    Measure the connected central saturation radius (in pixels) for each star in df
-    directly from the exposure's Data Quality (DQ_FLAGS['SATURATED']) array.
+    Measure the connected central saturation / compromised-core radius (in pixels) for
+    each star in df directly from the exposure's Data Quality array and finite science data.
 
-    Returns 0.0 when no saturated pixel falls within core_radius_px of the star center,
-    and otherwise returns the maximum radius of the connected saturated core component
-    (ignoring unrelated distant hot/saturated pixels).
+    Checks `SATURATED | NONLINEAR | DO_NOT_USE | DROPOUT` by default (plus non-finite
+    science pixels) so ramp-saturated or nonlinear bright star cores — even when
+    `SATURATED` bit 1 is not set on every pixel — are never classified into the
+    unsaturated 'faint' core tier.
+
+    Returns 0.0 when no flagged/non-finite pixel falls within core_radius_px of the star
+    center, and otherwise returns the maximum radius of the connected compromised core
+    component (ignoring unrelated distant hot/saturated pixels).
     """
     n = len(df)
-    if n == 0 or l2_data is None or l2_data.dq is None:
+    if n == 0 or l2_data is None:
         return np.zeros(n, dtype=float)
 
-    dq = l2_data.dq
-    ny, nx = dq.shape
-    sat_bit = DQ_FLAGS["SATURATED"]
+    dq = getattr(l2_data, "dq", None)
+    data = getattr(l2_data, "data", None)
+    if dq is None and data is None:
+        return np.zeros(n, dtype=float)
+
+    ref_arr = dq if dq is not None else data
+    ny, nx = ref_arr.shape
+
+    flag_names = dq_flags if dq_flags is not None else ("SATURATED", "NONLINEAR", "DO_NOT_USE", "DROPOUT")
+    core_bad_bitmask = 0
+    for fname in flag_names:
+        core_bad_bitmask |= int(DQ_FLAGS.get(fname, 0))
+    if core_bad_bitmask == 0:
+        core_bad_bitmask = int(DQ_FLAGS["SATURATED"])
 
     xs = pd.to_numeric(df["x"], errors="coerce").to_numpy(dtype=float) if "x" in df.columns else np.full(n, np.nan)
     ys = pd.to_numeric(df["y"], errors="coerce").to_numpy(dtype=float) if "y" in df.columns else np.full(n, np.nan)
@@ -968,7 +985,11 @@ def measure_core_saturation_radii(
         if x1 <= x0 or y1 <= y0:
             continue
 
-        patch_sat = (dq[y0:y1, x0:x1] & sat_bit) > 0
+        patch_sat = np.zeros((y1 - y0, x1 - x0), dtype=bool)
+        if dq is not None:
+            patch_sat |= (dq[y0:y1, x0:x1] & core_bad_bitmask) > 0
+        if data is not None:
+            patch_sat |= ~np.isfinite(data[y0:y1, x0:x1])
         if not np.any(patch_sat):
             continue
 
@@ -979,14 +1000,14 @@ def measure_core_saturation_radii(
         if not np.any(patch_sat & in_core):
             continue
 
-        # Isolate connected saturated component(s) touching the central core
+        # Isolate connected saturated/compromised component(s) touching the central core
         labeled, n_comp = ndimage.label(patch_sat, structure=struct)
         core_labels = np.unique(labeled[in_core & (labeled > 0)])
         if len(core_labels) == 0:
             continue
 
         core_comp = np.isin(labeled, core_labels)
-        r_sat[i] = float(np.max(dist[core_comp]))
+        r_sat[i] = max(float(np.max(dist[core_comp])), 0.5)
 
     return r_sat
 

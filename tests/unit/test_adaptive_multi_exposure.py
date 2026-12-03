@@ -418,3 +418,145 @@ class TestMemoryAdaptiveStackingAndCropping:
             assert np.allclose(stk_big, stk_tiny, atol=1e-6, equal_nan=True)
             assert np.array_equal(cov_big, cov_tiny)
             assert np.allclose(var_big, var_tiny, atol=1e-6, equal_nan=True)
+
+
+
+class TestFaintCoreSaturationRejection:
+    """Tests ensuring saturated, nonlinear, flat-topped, or dipping stars never pollute the Faint core."""
+
+    def test_measure_core_saturation_flags_nonlinear_dnu_and_nan(self):
+        ny, nx = 128, 128
+        data = np.ones((ny, nx), dtype=np.float32)
+        dq = np.zeros((ny, nx), dtype=np.uint32)
+
+        # Star 0: clean unsaturated core
+        # Star 1: NONLINEAR only (bit 16, no SATURATED bit 1)
+        dq[30:33, 30:33] = DQ_FLAGS["NONLINEAR"]
+        # Star 2: DO_NOT_USE only (bit 0)
+        dq[60:63, 60:63] = DQ_FLAGS["DO_NOT_USE"]
+        # Star 3: NaN core with DQ=0
+        data[90, 90] = np.nan
+
+        from types import SimpleNamespace
+        l2 = SimpleNamespace(data=data, dq=dq)
+        df = pd.DataFrame({
+            "source_id": ["clean", "nonlinear", "dnu", "nan_core"],
+            "x": [15.0, 31.0, 61.0, 90.0],
+            "y": [15.0, 31.0, 61.0, 90.0],
+        })
+        r_sat = measure_core_saturation_radii(l2, df, core_radius_px=3.0)
+        assert r_sat[0] == 0.0
+        assert r_sat[1] > 0.0
+        assert r_sat[2] > 0.0
+        # Even a single bad/NaN center pixel (dist=0) must return r_sat >= 0.5 so it's never classified faint
+        assert r_sat[3] >= 0.5
+
+    def test_measure_stamp_core_sharpness_separates_psf_from_flattop(self):
+        from romanepsf.stamps import measure_stamp_core_sharpness
+
+        sz = 51
+        half = (sz - 1) // 2
+        yy, xx = np.indices((sz, sz))
+        r = np.hypot(xx - half, yy - half)
+
+        # Sharp Moffat point source
+        psf = (1.0 + (r / 0.8) ** 2) ** (-1.52)
+        m_sharp = measure_stamp_core_sharpness(psf.astype(np.float32))
+        assert m_sharp["is_flat_or_dipping"] is False
+        assert m_sharp["core_to_ring"] > 10.0
+        assert m_sharp["core_to_wing"] > 50.0
+
+        # Flat-topped / ramp-clipped star (saturated inside r < 4 px)
+        flattop = np.minimum(psf * 200.0, 1.0)
+        m_flat = measure_stamp_core_sharpness(flattop.astype(np.float32))
+        assert m_flat["is_flat_or_dipping"] is True
+        assert m_flat["core_to_ring"] <= 1.5
+
+        # Dipping (donut) saturated core
+        donut = psf.copy()
+        donut[r < 2.0] *= 0.01
+        m_donut = measure_stamp_core_sharpness(donut.astype(np.float32))
+        assert m_donut["is_flat_or_dipping"] is True
+
+    def test_bimodal_flattop_interlopers_rejected_from_faint_core_assembly(self):
+        """
+        Reproduce the bimodal Faint radial profile bug: 12 clean unsaturated Moffat
+        stars mixed with 6 bright flat-topped/ramp-clipped interlopers that would
+        otherwise hijack inverse-variance weights and drag the core down ~10x.
+        """
+        from romanepsf.assembly import filter_faint_core_outliers
+
+        sz = 61
+        half = (sz - 1) // 2
+        yy, xx = np.indices((sz, sz))
+        r = np.hypot(xx - half, yy - half)
+        true_psf = (1.0 + (r / 0.8) ** 2) ** (-1.52)
+        true_psf = true_psf / np.sum(true_psf)
+
+        rng = np.random.default_rng(123)
+        stamps_f = []
+
+        # 12 clean unsaturated faint stars
+        for i in range(12):
+            flux = 500.0 * true_psf + rng.normal(0.0, 1e-4, size=(sz, sz))
+            stamps_f.append(
+                StellarStamp(
+                    source_id=f"clean_{i}",
+                    tier="faint",
+                    mag=16.5,
+                    data=flux.astype(np.float32),
+                    mask=np.zeros((sz, sz), dtype=bool),
+                    center_original=(100.0, 100.0),
+                    size=sz,
+                    bkg_rms=1e-4,
+                    snr_blend=15.0,
+                )
+            )
+
+        # 6 bright flat-topped / partially ramp-clipped interlopers (100x brighter wings,
+        # capped core so normalized peak sits ~100x lower than true PSF — even with gentle 2x slope)
+        for i in range(6):
+            bright_wing = 50000.0 * true_psf
+            # Clip at wing(r=3.5) with a mild 1.8x central hump so it even bypasses naive 1.5x test
+            clip_level = float(bright_wing[half, half + 4])
+            clipped = np.minimum(bright_wing, clip_level * (1.0 + 0.8 * np.exp(-0.5 * (r / 3.0) ** 2)))
+            clipped += rng.normal(0.0, 1e-4, size=(sz, sz))
+            stamps_f.append(
+                StellarStamp(
+                    source_id=f"sat_interloper_{i}",
+                    tier="faint",
+                    mag=12.0,
+                    data=clipped.astype(np.float32),
+                    mask=np.zeros((sz, sz), dtype=bool),
+                    center_original=(200.0, 200.0),
+                    size=sz,
+                    bkg_rms=1e-4,
+                    snr_blend=500.0,  # Huge SNR that would hijack ref_star + IVW weights!
+                )
+            )
+
+        # Direct filter check
+        kept, n_rej = filter_faint_core_outliers(stamps_f, normalized=False)
+        assert n_rej == 6
+        assert len(kept) == 12
+        assert all(s.source_id.startswith("clean_") for s in kept)
+
+        # End-to-end assembly check with inverse_variance weighting
+        cfg = AssemblySection(
+            canvas_size=61,
+            weighting="inverse_variance",
+            adaptive_radii=True,
+            norm_depth=(20.0, 22.0),
+            blend_depth=(24.0, 25.0),
+            min_snr=5.0,
+        )
+        epsf, diag = assemble_composite_extended_psf(
+            {"faint": stamps_f, "medium": [], "bright": []},
+            output_size=61,
+            cfg=cfg,
+            device="cpu",
+        )
+        assert diag["faint_core_rejected"] == 6
+        assert len(diag["faint_stamps_used"]) == 12
+        # Central peak must match true unsaturated Moffat peak within 5% (not dragged down 10x!)
+        assert abs(epsf[half, half] - true_psf[half, half]) / true_psf[half, half] < 0.05

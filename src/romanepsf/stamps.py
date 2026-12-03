@@ -111,6 +111,92 @@ def measure_stamp_blend_snr(
     return float(snr) if np.isfinite(snr) else 0.0
 
 
+def measure_stamp_core_sharpness(
+    data: np.ndarray,
+    mask: Optional[np.ndarray] = None,
+    min_core_to_ring: float = 1.5,
+) -> Dict[str, Any]:
+    """
+    Measure empirical core sharpness and concentration of an aligned postage stamp
+    to detect unflagged saturated, nonlinear, ramp-clipped, off-center, or extended
+    interlopers that must not contaminate the unsaturated 'faint' core tier.
+
+    Returns a dictionary containing:
+    - core_valid_frac : fraction of finite unmasked pixels within r <= 1.5 px
+    - i_center        : central flux (center pixel if valid, else max valid in r <= 1.05 px)
+    - i_ring_mid      : median valid flux in 2.5 <= r <= 4.5 px
+    - i_ring_out      : median valid flux in 4.5 <= r <= 10.0 px
+    - core_to_ring    : i_center / i_ring_mid
+    - core_to_wing    : i_center / i_ring_out
+    - is_flat_or_dipping : True if core is masked, non-positive, flat-topped, or dipping
+    """
+    out: Dict[str, Any] = {
+        "core_valid_frac": 0.0,
+        "i_center": np.nan,
+        "i_ring_mid": np.nan,
+        "i_ring_out": np.nan,
+        "core_to_ring": np.nan,
+        "core_to_wing": np.nan,
+        "is_flat_or_dipping": True,
+    }
+    if data is None or data.ndim != 2 or data.size == 0:
+        return out
+
+    ny, nx = data.shape
+    cy, cx = (ny - 1) / 2.0, (nx - 1) / 2.0
+    r_max = min(cx, cy)
+
+    valid = np.isfinite(data)
+    if mask is not None:
+        valid &= (~np.asarray(mask, dtype=bool))
+
+    yy, xx = np.indices((ny, nx))
+    r = np.hypot(xx - cx, yy - cy)
+
+    in_core_15 = r <= 1.5
+    n_core_tot = int(np.sum(in_core_15))
+    n_core_val = int(np.sum(valid & in_core_15))
+    core_valid_frac = (n_core_val / float(n_core_tot)) if n_core_tot > 0 else 0.0
+    out["core_valid_frac"] = float(core_valid_frac)
+
+    iy0, ix0 = int(round(cy)), int(round(cx))
+    if 0 <= iy0 < ny and 0 <= ix0 < nx and valid[iy0, ix0]:
+        i_center = float(data[iy0, ix0])
+    else:
+        inner_vals = data[valid & (r <= 1.05)]
+        i_center = float(np.max(inner_vals)) if inner_vals.size > 0 else np.nan
+    out["i_center"] = i_center
+
+    if r_max >= 5.0:
+        mid_vals = data[valid & (r >= 2.5) & (r <= 4.5)]
+        if mid_vals.size >= 4:
+            out["i_ring_mid"] = float(np.median(mid_vals))
+
+    if r_max >= 6.0:
+        r_out_hi = min(10.0, r_max)
+        out_vals = data[valid & (r >= 4.5) & (r <= r_out_hi)]
+        if out_vals.size >= 6:
+            out["i_ring_out"] = float(np.median(out_vals))
+
+    i_mid = out["i_ring_mid"]
+    i_out = out["i_ring_out"]
+
+    if np.isfinite(i_center) and i_center > 0.0:
+        if np.isfinite(i_mid):
+            out["core_to_ring"] = float(i_center / i_mid) if i_mid > 0.0 else float("inf")
+        if np.isfinite(i_out):
+            out["core_to_wing"] = float(i_center / i_out) if i_out > 0.0 else float("inf")
+
+    flat_or_dipping = (
+        (core_valid_frac < 0.5)
+        or (not np.isfinite(i_center))
+        or (i_center <= 0.0)
+        or (np.isfinite(i_mid) and i_mid > 0.0 and i_center <= float(min_core_to_ring) * i_mid)
+    )
+    out["is_flat_or_dipping"] = bool(flat_or_dipping)
+    return out
+
+
 def get_adaptive_stamp_size(
     mag: float,
     tier: str,
@@ -580,9 +666,9 @@ def process_star_stamps(
     roll_ref = float(getattr(l2_data, "pa_aperture", l2_data.meta.get("roll_ref", 0.0)))
     pixel_scale = float(getattr(l2_data, "pixel_scale", 0.11))
 
-    # Base bad pixel mask (excluding SATURATED for custom faint core logic)
+    # Base bad pixel mask (excluding SATURATED/NONLINEAR for custom faint core logic)
     dq_hard_bad = get_dq_mask(l2_data.dq, ["DO_NOT_USE", "DROPOUT"])
-    dq_saturated = get_dq_mask(l2_data.dq, ["SATURATED"])
+    dq_saturated = get_dq_mask(l2_data.dq, ["SATURATED", "NONLINEAR"])
 
     bkg_depth = (29.0, 31.0)
     bkg_sig_upper = 2.0
@@ -800,6 +886,17 @@ def process_star_stamps(
             sub_dy = cy - iy
             aligned_data, aligned_mask = recenter_and_align_stamp(flux_cutout, mask, (sub_dx, sub_dy))
 
+            # 6.25 Empirical core sharpness gate for Faint tier (rejects unflagged saturated/flat-topped cores)
+            core_metrics = measure_stamp_core_sharpness(aligned_data, aligned_mask)
+            if adaptive_mode and tier == "faint" and core_metrics["is_flat_or_dipping"]:
+                logger.debug(
+                    f"Rejecting faint star {row.get('source_id')} (mag={mag:.2f}): "
+                    f"flat/dipping or masked core (core_valid_frac={core_metrics['core_valid_frac']:.2f}, "
+                    f"core_to_ring={core_metrics['core_to_ring']:.2f})"
+                )
+                del raw_cutout, flux_cutout, mask, res_map, dq_mask_bool
+                continue
+
             # 6.5 Empirical SNR verification in blend_depth annulus
             eff_blend_depth = tuple(blend_depth) if blend_depth is not None else (24.0, 25.0)
             snr_blend_meas = measure_stamp_blend_snr(
@@ -888,6 +985,8 @@ def process_star_stamps(
                 "bkg_rms": bkg_rms,
                 "bkg_depth": bkg_depth,
                 "bkg_subtracted": subtract_background,
+                "core_to_ring": core_metrics.get("core_to_ring"),
+                "core_to_wing": core_metrics.get("core_to_wing"),
             }
             if include_debug_cutouts:
                 debug_dict.update({
@@ -928,6 +1027,7 @@ __all__ = [
     "StellarStamp",
     "StampData",
     "measure_stamp_blend_snr",
+    "measure_stamp_core_sharpness",
     "get_adaptive_stamp_size",
     "get_science_stamp_size",
     "extract_cutout",

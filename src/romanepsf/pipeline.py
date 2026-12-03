@@ -89,6 +89,18 @@ logger = logging.getLogger("romanepsf.pipeline")
 RomanPSFConfig = PipelineConfig
 
 
+def _stamps_for_plotting(
+    stamps_by_tier: Dict[str, List[StellarStamp]],
+    diagnostics: Optional[Dict[str, Any]],
+) -> Dict[str, List[StellarStamp]]:
+    """Return tier stamp dict reflecting post-assembly faint core filtering for accurate plots."""
+    if not isinstance(diagnostics, dict) or not diagnostics.get("faint_stamps_used"):
+        return stamps_by_tier
+    out = dict(stamps_by_tier)
+    out["faint"] = list(diagnostics["faint_stamps_used"])
+    return out
+
+
 def _gaia_auth_kwargs(cfg: Config) -> Dict[str, Any]:
     """Extract Gaia authentication and TAP mirror settings from PipelineConfig."""
     data_cfg = getattr(cfg, "data", None)
@@ -954,10 +966,11 @@ def run_single_detector(
     # 16. Persist Radial Profiles Data (.npz) and Generate Default Diagnostic Plots 1 & 2
     npz_path = resolved_output_dir / f"roman_epsf_{resolved_detector.lower()}_radial_profiles.npz"
     try:
+        plot_stamps = _stamps_for_plotting(stamps_by_tier, diagnostics)
         save_radial_profiles_data(
             output_npz_path=npz_path,
             composite_epsf=epsf_model,
-            pooled_stamps=stamps_by_tier,
+            pooled_stamps=plot_stamps,
             diagnostics=diagnostics,
             pixel_scale=pixel_scale,
         )
@@ -1185,10 +1198,11 @@ def run_pipeline(
     # 6. Persist Radial Profiles Data (.npz) and Generate Default Diagnostic Plots 1 & 2
     npz_path = cfg.data.output_dir / "roman_epsf_radial_profiles.npz"
     try:
+        plot_stamps = _stamps_for_plotting(pooled_stamps, diagnostics)
         save_radial_profiles_data(
             output_npz_path=npz_path,
             composite_epsf=composite_epsf,
-            pooled_stamps=pooled_stamps,
+            pooled_stamps=plot_stamps,
             diagnostics=diagnostics,
             pixel_scale=0.11,
             growth_rate=getattr(cfg.profile, "growth_rate", 1.03),
@@ -1932,10 +1946,11 @@ def run_sca_batch_pipeline(
     # 9. Persist Radial Profiles Data (.npz) and Generate Default Diagnostic Plots 1 & 2
     npz_path = resolved_cfg.data.output_dir / f"roman_epsf_{target_sca.lower()}_radial_profiles.npz"
     try:
+        plot_stamps = _stamps_for_plotting(pooled_stamps, diagnostics)
         save_radial_profiles_data(
             output_npz_path=npz_path,
             composite_epsf=composite_epsf,
-            pooled_stamps=pooled_stamps,
+            pooled_stamps=plot_stamps,
             diagnostics=diagnostics,
             pixel_scale=0.11,
             growth_rate=getattr(resolved_cfg.profile, "growth_rate", 1.03),

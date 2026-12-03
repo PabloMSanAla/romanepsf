@@ -149,6 +149,7 @@ def stack_tier_stamps_torch(
     memory_fraction: float = 0.70,
     num_workers: Optional[int] = None,
     max_memory_bytes: Optional[int] = None,
+    max_rel_weight: float = 1e4,
 ) -> Union[Tuple[np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """
     Stack aligned stamps within a tier using RAM- and CPU-adaptive PyTorch tensor stacking
@@ -209,7 +210,8 @@ def stack_tier_stamps_torch(
         med_sig = float(np.nanmedian(sig_arr[np.isfinite(sig_arr) & (sig_arr > 0.0)]))
         sig_filled_64 = np.where(np.isfinite(sig_arr) & (sig_arr > 0.0), sig_arr, med_sig)
         sig_filled = sig_filled_64.astype(np.float32)
-        rel_w = np.clip((med_sig / sig_filled_64) ** 2, 1e-4, 1e4).astype(np.float32)
+        w_cap = max(float(max_rel_weight), 1.0)
+        rel_w = np.clip((med_sig / sig_filled_64) ** 2, 1.0 / w_cap, w_cap).astype(np.float32)
 
     # Plan memory-bounded strips across available RAM/VRAM
     budget_bytes = get_available_memory_bytes(
@@ -493,6 +495,104 @@ def determine_overlap_scale_factor_dual(
     ratios = v_in[valid] / v_out[valid]
     scale = float(np.median(ratios))
     return scale if (np.isfinite(scale) and scale > 0.0) else 1.0
+
+
+def filter_faint_core_outliers(
+    stamp_list: List[StellarStamp],
+    min_core_ratio_to_locus: float = 0.25,
+    max_core_ratio_to_locus: float = 4.0,
+    min_core_to_ring: float = 1.5,
+    normalized: bool = False,
+) -> Tuple[List[StellarStamp], int]:
+    """
+    Reject flat-topped, saturated, nonlinear, ramp-clipped, off-center, or extended
+    interlopers from the 'faint' (core) tier using empirical core sharpness and
+    concentration relative to the sharp unsaturated point-source locus.
+
+    Physics:
+    - An unsaturated point source achieves the maximum physically possible central
+      concentration (I_center / I_wing). Saturation, nonlinearity, bad centering,
+      or extended morphology can only depress the core relative to the wings.
+    - Comparing against the 80th percentile ('upper locus') is robust even when
+      30-50% of candidate faint stamps are flat-topped/saturated interlopers, while
+      remaining immune to a few upper hot-pixel outliers.
+
+    Parameters
+    ----------
+    stamp_list : List[StellarStamp]
+        Candidate faint-tier stamps.
+    min_core_ratio_to_locus : float, default 0.25
+        Minimum ratio to the 80th-percentile point-source concentration/core locus.
+    max_core_ratio_to_locus : float, default 4.0
+        Maximum ratio to the 80th-percentile normalized core locus (rejects central CR/hot pixels).
+    min_core_to_ring : float, default 1.5
+        Minimum I_center / I(2.5 <= r <= 4.5 px) required to reject flat/dipping cores.
+    normalized : bool, default False
+        If False (pre-normalization), filters on scale-free intrinsic concentration
+        I_center / I_wing(4.5..10 px). If True (post-normalization), filters on
+        normalized central flux I_center.
+
+    Returns
+    -------
+    (kept_stamps, n_rejected) : Tuple[List[StellarStamp], int]
+    """
+    if not stamp_list or len(stamp_list) <= 2:
+        return stamp_list, 0
+
+    from romanepsf.stamps import measure_stamp_core_sharpness
+
+    metrics = [
+        measure_stamp_core_sharpness(s.data, s.mask, min_core_to_ring=min_core_to_ring)
+        for s in stamp_list
+    ]
+
+    min_keep = min(3, len(stamp_list))
+
+    # Stage 1: Reject flat-topped, dipping, or heavily masked cores
+    stage1_idx = [i for i, m in enumerate(metrics) if not m["is_flat_or_dipping"]]
+    if len(stage1_idx) < min_keep:
+        # Safety fallback: never empty the tier if synthetic fixture is very broad
+        stage1_idx = list(range(len(stamp_list)))
+
+    # Stage 2: Population locus check (activates once >= 5 candidates exist)
+    kept_idx = stage1_idx
+    if len(stage1_idx) >= 5:
+        if normalized:
+            vals = np.array([metrics[i]["i_center"] for i in stage1_idx], dtype=np.float64)
+            finite_pos = np.isfinite(vals) & (vals > 0.0)
+            if int(np.sum(finite_pos)) >= 5:
+                locus = float(np.percentile(vals[finite_pos], 80.0))
+                lo = float(min_core_ratio_to_locus) * locus
+                hi = float(max_core_ratio_to_locus) * locus
+                cand_idx = [
+                    idx for idx, v in zip(stage1_idx, vals)
+                    if np.isfinite(v) and (v >= lo) and (v <= hi)
+                ]
+                if len(cand_idx) >= min_keep:
+                    kept_idx = cand_idx
+        else:
+            # Scale-free intrinsic concentration: prefer core_to_wing, fall back to core_to_ring
+            concs = []
+            for i in stage1_idx:
+                c_w = metrics[i]["core_to_wing"]
+                c_r = metrics[i]["core_to_ring"]
+                val = c_w if (np.isfinite(c_w) and c_w > 0.0) else c_r
+                concs.append(val)
+            conc_arr = np.array(concs, dtype=np.float64)
+            finite_pos = np.isfinite(conc_arr) & (conc_arr > 0.0)
+            if int(np.sum(finite_pos)) >= 5:
+                locus = float(np.percentile(conc_arr[finite_pos], 80.0))
+                lo = float(min_core_ratio_to_locus) * locus
+                cand_idx = [
+                    idx for idx, v in zip(stage1_idx, conc_arr)
+                    if (not np.isfinite(v)) or (v >= lo)
+                ]
+                if len(cand_idx) >= min_keep:
+                    kept_idx = cand_idx
+
+    n_rejected = len(stamp_list) - len(kept_idx)
+    kept_stamps = [stamp_list[i] for i in kept_idx]
+    return kept_stamps, n_rejected
 
 
 def normalize_stamps_within_tier(
@@ -1072,7 +1172,10 @@ def assemble_composite_extended_psf(
     if norm_depth_mb is None:
         norm_depth_mb = (20.0, 22.0)
 
+    faint_core_rejected = 0
     if has_f:
+        # Filter flat-topped/saturated/low-concentration interlopers BEFORE picking ref_star
+        stamps_f, n_rej_pre = filter_faint_core_outliers(stamps_f, normalized=False)
         stamps_f = normalize_stamps_within_tier(
             stamps_f,
             tier_name="faint",
@@ -1082,6 +1185,14 @@ def assemble_composite_extended_psf(
             growth_rate=profile_growth_rate,
             random_seed=rand_seed,
         )
+        # Second pass on normalized core flux to catch any remaining depressed cores or central CRs
+        stamps_f, n_rej_post = filter_faint_core_outliers(stamps_f, normalized=True)
+        faint_core_rejected = int(n_rej_pre + n_rej_post)
+        if faint_core_rejected > 0:
+            logger.info(
+                f"Filtered {faint_core_rejected} flat-topped/saturated core interloper(s) from Faint tier "
+                f"(pre-norm={n_rej_pre}, post-norm={n_rej_post}; keeping {len(stamps_f)} sharp unsaturated stars)."
+            )
     if has_m:
         stamps_m = normalize_stamps_within_tier(
             stamps_m,
@@ -1115,6 +1226,7 @@ def assemble_composite_extended_psf(
         stack_tier_stamps_torch(
             stamps_f, device=device, sigma_clip=stack_sigma, weighting=weighting,
             return_variance=True, memory_fraction=mem_frac, num_workers=n_workers_asm,
+            max_rel_weight=25.0,
         )
         if has_f
         else (None, None, None)
@@ -1372,6 +1484,8 @@ def assemble_composite_extended_psf(
         "prof_m_scaled": prof_m_scaled,
         "r_b": r_b,
         "prof_b": prof_b,
+        "faint_core_rejected": faint_core_rejected,
+        "faint_stamps_used": stamps_f if has_f else [],
     }
 
     return extended_psf, diagnostics
