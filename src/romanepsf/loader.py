@@ -19,14 +19,16 @@ import warnings
 import numpy as np
 import roman_datamodels as rdm
 
-# Suppress harmless ASDF package version warnings
+# Suppress harmless ASDF package version and schema-tag conversion warnings
 try:
-    from asdf.exceptions import AsdfPackageVersionWarning
+    from asdf.exceptions import AsdfPackageVersionWarning, AsdfConversionWarning
     warnings.filterwarnings("ignore", category=AsdfPackageVersionWarning)
+    warnings.filterwarnings("ignore", category=AsdfConversionWarning)
 except ImportError:
     pass
 warnings.filterwarnings("ignore", message=r".*was created with extension URI.*")
 warnings.filterwarnings("ignore", message=r".*AsdfPackageVersionWarning.*")
+warnings.filterwarnings("ignore", message=r".*is not recognized, converting to raw Python data structure.*")
 
 logger = logging.getLogger("romanepsf.loader")
 
@@ -536,30 +538,127 @@ def get_mast_missions_client(token: Optional[str] = None) -> Any:
     return missions
 
 
+class _AsdfTreeProxy:
+    """
+    Lightweight attribute-access proxy over a raw ASDF dict / TaggedDict tree.
+    Used when roman_datamodels does not recognize a newer schema tag (e.g. wfi_image-2.2.0)
+    so downstream code can access dm.data, dm.err, dm.dq, dm.meta.wcs, etc. seamlessly.
+    """
+
+    def __init__(self, mapping: Any) -> None:
+        object.__setattr__(self, "_mapping", mapping)
+
+    def __getattr__(self, name: str) -> Any:
+        mapping = object.__getattribute__(self, "_mapping")
+        if isinstance(mapping, dict) and name in mapping:
+            val = mapping[name]
+            if isinstance(val, dict):
+                return _AsdfTreeProxy(val)
+            return val
+        raise AttributeError(name)
+
+    def __contains__(self, key: str) -> bool:
+        mapping = object.__getattribute__(self, "_mapping")
+        return isinstance(mapping, dict) and key in mapping
+
+    def __getitem__(self, key: str) -> Any:
+        mapping = object.__getattribute__(self, "_mapping")
+        val = mapping[key]
+        return _AsdfTreeProxy(val) if isinstance(val, dict) else val
+
+    def get(self, key: str, default: Any = None) -> Any:
+        mapping = object.__getattribute__(self, "_mapping")
+        if isinstance(mapping, dict) and key in mapping:
+            val = mapping[key]
+            return _AsdfTreeProxy(val) if isinstance(val, dict) else val
+        return default
+
+
+def _as_float(val: Any, default: Optional[float] = None) -> Optional[float]:
+    """Convert plain scalar or astropy Quantity to float."""
+    if val is None:
+        return default
+    raw = getattr(val, "value", val)
+    return float(raw)
+
+
+def _open_via_asdf_fallback(target: Any) -> Any:
+    """Open a local ASDF path or stream with asdf.open and return (af_context, proxy)."""
+    import asdf
+
+    af = asdf.open(target)
+    root = af.tree.get("roman", af.tree) if isinstance(af.tree, dict) else af.tree
+    return af, _AsdfTreeProxy(root)
+
+
 @contextmanager
 def open_roman_datamodel(
     source: Union[str, Path],
     mast_token: Optional[str] = None,
     is_uri: Optional[bool] = None,
+    prefer_asdf: bool = False,
 ) -> Iterator[Any]:
     """
     Context manager opening a Roman Level 2 datamodel from either a local ASDF file
     or a Roman Nexus / MAST URI via MastMissions.get_product(uri=...).
+
+    Automatically falls back to raw asdf.open() wrapped in _AsdfTreeProxy when
+    roman_datamodels raises a schema-tag error (e.g. 'Unknown datamodel type: TaggedDict'
+    for newer wfi_image-2.2.0 files).
     """
     use_uri = is_mast_uri(source) if is_uri is None else bool(is_uri)
+    missions = None
+    uri_str = str(source).strip()
+
     if use_uri:
-        uri_str = str(source).strip()
         missions = get_mast_missions_client(token=mast_token)
         logger.debug("Streaming Roman L2 product from MAST/Nexus URI: %s", uri_str)
-        product = missions.get_product(uri=uri_str)
-        with rdm.open(product) as dm:
-            yield dm
+        target: Any = missions.get_product(uri=uri_str)
     else:
         path = Path(source)
         if not path.is_file():
             raise FileNotFoundError(f"ASDF file not found: {source}")
-        with rdm.open(str(path)) as dm:
+        target = str(path)
+
+    if prefer_asdf:
+        af, proxy = _open_via_asdf_fallback(target)
+        try:
+            yield proxy
+        finally:
+            af.close()
+        return
+
+    try:
+        with rdm.open(target) as dm:
             yield dm
+        return
+    except (TypeError, ValueError) as exc:
+        msg = str(exc).lower()
+        if "unknown datamodel type" not in msg and "taggeddict" not in msg and "asdf.open" not in msg:
+            raise
+        logger.debug(
+            "roman_datamodels schema mismatch for %s (%s); falling back to asdf.open().",
+            get_source_name(source),
+            exc,
+        )
+
+    # Rewind seekable stream (or re-request product if stream was consumed/closed) before asdf.open()
+    if use_uri and not isinstance(target, (str, Path)):
+        rewound = False
+        if hasattr(target, "seek") and not getattr(target, "closed", False):
+            try:
+                target.seek(0)
+                rewound = True
+            except Exception:
+                rewound = False
+        if not rewound and missions is not None:
+            target = missions.get_product(uri=uri_str)
+
+    af, proxy = _open_via_asdf_fallback(target)
+    try:
+        yield proxy
+    finally:
+        af.close()
 
 
 def _extract_detector_name(dm_or_path: Any, path_or_uri: Union[str, Path]) -> str:
@@ -649,12 +748,12 @@ def load_l2_image(
         if phot_meta is not None:
             raw_conv = getattr(phot_meta, "conversion_megajanskys", 1.0)
             try:
-                conv_factor = float(raw_conv)
+                conv_factor = float(_as_float(raw_conv))
                 if not np.isfinite(conv_factor) or conv_factor <= 0:
                     raise ValueError(f"Invalid photometric conversion factor: {conv_factor}")
             except (ValueError, TypeError) as e:
                 raise ValueError(f"Invalid photometric conversion factor: {raw_conv}") from e
-            pixel_area = float(getattr(phot_meta, "pixel_area", NOMINAL_PIXEL_AREA))
+            pixel_area = float(_as_float(getattr(phot_meta, "pixel_area", NOMINAL_PIXEL_AREA), NOMINAL_PIXEL_AREA))
         else:
             conv_factor = 1.0
             pixel_area = NOMINAL_PIXEL_AREA
@@ -682,9 +781,9 @@ def load_l2_image(
         wcsinfo_meta = getattr(dm.meta, "wcsinfo", None)
         pa_aperture = 0.0
         if pointing_meta is not None and hasattr(pointing_meta, "pa_aperture") and pointing_meta.pa_aperture is not None:
-            pa_aperture = float(pointing_meta.pa_aperture)
+            pa_aperture = float(_as_float(pointing_meta.pa_aperture, 0.0))
         elif wcsinfo_meta is not None and hasattr(wcsinfo_meta, "roll_ref") and wcsinfo_meta.roll_ref is not None:
-            pa_aperture = float(wcsinfo_meta.roll_ref)
+            pa_aperture = float(_as_float(wcsinfo_meta.roll_ref, 0.0))
 
         # Extract var_poisson if available in Level 2 ASDF
         var_poisson = (
@@ -747,7 +846,7 @@ def load_l2_image(
             if (sky_std_val is not None and np.isfinite(sky_std_val) and sky_std_val > 0.0)
             else None
         )
-        exposure_time = float(getattr(getattr(dm.meta, "exposure", None), "exposure_time", 294.10974))
+        exposure_time = float(_as_float(getattr(getattr(dm.meta, "exposure", None), "exposure_time", 294.10974), 294.10974))
 
         # Compile metadata dictionary
         meta_dict: Dict[str, Any] = {

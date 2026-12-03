@@ -21,14 +21,16 @@ from pathlib import Path
 from typing import Optional, List, Sequence, Tuple, Union
 import click
 
-# Suppress harmless ASDF package version warnings when reading newer extension schemas
+# Suppress harmless ASDF package version and schema-tag conversion warnings
 try:
-    from asdf.exceptions import AsdfPackageVersionWarning
+    from asdf.exceptions import AsdfPackageVersionWarning, AsdfConversionWarning
     warnings.filterwarnings("ignore", category=AsdfPackageVersionWarning)
+    warnings.filterwarnings("ignore", category=AsdfConversionWarning)
 except ImportError:
     pass
 warnings.filterwarnings("ignore", message=r".*was created with extension URI.*")
 warnings.filterwarnings("ignore", message=r".*AsdfPackageVersionWarning.*")
+warnings.filterwarnings("ignore", message=r".*is not recognized, converting to raw Python data structure.*")
 
 from romanepsf import __version__
 from romanepsf.config import load_config, Config, resolve_device, normalize_sca_id

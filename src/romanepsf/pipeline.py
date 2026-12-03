@@ -40,14 +40,16 @@ import pandas as pd
 from astropy.io import fits
 import torch
 
-# Suppress harmless ASDF package version warnings when reading newer extension schemas
+# Suppress harmless ASDF package version and schema-tag conversion warnings
 try:
-    from asdf.exceptions import AsdfPackageVersionWarning
+    from asdf.exceptions import AsdfPackageVersionWarning, AsdfConversionWarning
     warnings.filterwarnings("ignore", category=AsdfPackageVersionWarning)
+    warnings.filterwarnings("ignore", category=AsdfConversionWarning)
 except ImportError:
     pass
 warnings.filterwarnings("ignore", message=r".*was created with extension URI.*")
 warnings.filterwarnings("ignore", message=r".*AsdfPackageVersionWarning.*")
+warnings.filterwarnings("ignore", message=r".*is not recognized, converting to raw Python data structure.*")
 
 from romanepsf import __version__
 from romanepsf.config import PipelineConfig, Config, load_config, resolve_device
@@ -1264,7 +1266,7 @@ def fast_scan_asdf_footprint(
 
     try:
         if use_uri:
-            with open_roman_datamodel(asdf_path, mast_token=mast_token, is_uri=True) as dm:
+            with open_roman_datamodel(asdf_path, mast_token=mast_token, is_uri=True, prefer_asdf=True) as dm:
                 det = str(getattr(getattr(dm.meta, "instrument", None), "detector", "wfi01")).lower()
                 wcs = getattr(dm.meta, "wcs", None)
                 if wcs is None:

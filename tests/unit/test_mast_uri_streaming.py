@@ -130,11 +130,97 @@ def test_load_l2_image_streams_from_mast_uri(monkeypatch):
     assert l2.exposure_time == pytest.approx(150.0)
     assert l2.data.shape == (4088, 4088)
 
-    # Also verify fast_scan_asdf_footprint works via URI streaming
+    # Also verify fast_scan_asdf_footprint works via URI streaming (using asdf.open directly)
+    class FakeAsdfFile:
+        def __init__(self):
+            self.tree = {
+                "roman": {
+                    "data": mock_dm.data,
+                    "err": mock_dm.err,
+                    "dq": mock_dm.dq,
+                    "meta": {
+                        "instrument": {"detector": "WFI17", "optical_element": "F146"},
+                        "photometry": {"conversion_megajanskys": 0.24, "pixel_area": 2.801e-13},
+                        "pointing": {"pa_aperture": -45.0},
+                        "wcsinfo": {"roll_ref": -45.0, "v3yangle": -60.0, "vparity": -1},
+                        "exposure": {"exposure_time": 150.0},
+                        "wcs": mock_dm.meta.wcs,
+                    },
+                }
+            }
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("asdf.open", lambda target, **kw: FakeAsdfFile())
     det, bounds = fast_scan_asdf_footprint(SAMPLE_URI_1, mast_token="test_nexus_token")
     assert det == "wfi17"
     assert len(bounds) == 7
     assert bounds[0] > 230.0
+    _MAST_CLIENT_CACHE.clear()
+
+
+def test_load_l2_image_falls_back_to_asdf_open_on_taggeddict_schema_mismatch(monkeypatch):
+    """
+    Simulate Roman Nexus wfi_image-2.2.0 schema mismatch where roman_datamodels.open()
+    raises TypeError('Unknown datamodel type: <class asdf.tagged.TaggedDict>, please use asdf.open...').
+    """
+    _MAST_CLIENT_CACHE.clear()
+
+    class FakeMastMissions:
+        def __init__(self, mission="roman"):
+            pass
+
+        def login(self, token=None):
+            pass
+
+        def get_product(self, uri=None):
+            return f"streamed://{uri}"
+
+    fake_astroquery = types.ModuleType("astroquery")
+    fake_mast = types.ModuleType("astroquery.mast")
+    fake_mast.MastMissions = FakeMastMissions
+    monkeypatch.setitem(sys.modules, "astroquery", fake_astroquery)
+    monkeypatch.setitem(sys.modules, "astroquery.mast", fake_mast)
+
+    def failing_rdm_open(inp):
+        raise TypeError(
+            "Unknown datamodel type: <class 'asdf.tagged.TaggedDict'>, please use asdf.open for non-roman_datamodels files"
+        )
+
+    class FakeAsdfFile:
+        def __init__(self):
+            self.closed = False
+            self.tree = {
+                "roman": {
+                    "data": np.full((4088, 4088), 3.0, dtype=np.float32),
+                    "err": np.full((4088, 4088), 0.02, dtype=np.float32),
+                    "dq": np.zeros((4088, 4088), dtype=np.uint32),
+                    "meta": {
+                        "instrument": {"detector": "WFI01", "optical_element": "F129"},
+                        "photometry": {"conversion_megajanskys": 0.35, "pixel_area": 2.801e-13},
+                        "pointing": {"pa_aperture": 12.5},
+                        "wcsinfo": {"roll_ref": 12.5, "v3yangle": -60.0, "vparity": -1},
+                        "exposure": {"exposure_time": 120.0},
+                        "wcs": lambda x, y: (210.0 + x * 3e-5, 15.0 + y * 3e-5),
+                    },
+                }
+            }
+
+        def close(self):
+            self.closed = True
+
+    fake_af = FakeAsdfFile()
+    monkeypatch.setattr("roman_datamodels.open", failing_rdm_open)
+    monkeypatch.setattr("asdf.open", lambda target, **kw: fake_af)
+
+    l2 = load_l2_image(SAMPLE_URI_1, calibrate=True, mast_token="tok_220")
+    assert fake_af.closed is True
+    assert l2.detector == "WFI01"
+    assert l2.filter_name == "F129"
+    assert l2.exposure_time == pytest.approx(120.0)
+    assert l2.conversion_factor == pytest.approx(0.35)
+    assert l2.data.shape == (4088, 4088)
     _MAST_CLIENT_CACHE.clear()
 
 
