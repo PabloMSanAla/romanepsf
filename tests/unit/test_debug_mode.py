@@ -219,3 +219,62 @@ def test_debug_figure2_sky_annulus_and_profile_fill_between(tmp_path):
 
     assert res_path.is_file()
     assert res_path.stat().st_size > 50000  # valid high-resolution plot generated
+
+
+def test_process_star_stamps_preserves_include_debug_cutouts_over_config():
+    """
+    Passing include_debug_cutouts=True (as in --debug mode) must not be clobbered
+    by StampsSection.include_debug_cutouts=False, so Debug Figure 1 gets a real
+    2D radial_model, non-zero residual, and dq_mask.
+    """
+    import pandas as pd
+    from romanepsf.config import StampsSection, SpikesSection
+    from romanepsf.loader import RomanL2Data
+    from romanepsf.stamps import process_star_stamps
+
+    ny, nx = 512, 512
+    yy, xx = np.indices((ny, nx))
+    r = np.hypot(xx - 256.0, yy - 256.0)
+    img = (1.0 + 2000.0 * (1.0 + (r / 1.5) ** 2) ** (-1.52)).astype(np.float32)
+    # Add an off-center contaminant star so residual is non-trivial
+    r_c = np.hypot(xx - 295.0, yy - 275.0)
+    img += (500.0 * np.exp(-0.5 * (r_c / 2.0) ** 2)).astype(np.float32)
+
+    l2 = RomanL2Data(
+        detector="WFI01",
+        filter_name="F146",
+        data=img,
+        raw_data=img,
+        err=np.ones_like(img) * 0.05,
+        dq=np.zeros((ny, nx), dtype=np.uint32),
+        wcs=None,
+        pa_aperture=0.0,
+        pixel_scale=0.11,
+        conversion_factor=1.0,
+        pixel_area=2.8e-13,
+        zp_ab=26.8,
+        meta={"exposure_time": 100.0},
+    )
+    cat = pd.DataFrame({
+        "source_id": ["bright_1"],
+        "x": [256.0],
+        "y": [256.0],
+        "mag_lambda": [11.5],
+        "tier": ["bright"],
+    })
+    stamps_cfg = StampsSection(include_debug_cutouts=False)
+    stamps_cfg.sizes.bright_max = 151
+    out = process_star_stamps(
+        l2_data=l2,
+        catalog_df=cat,
+        spikes_cfg=SpikesSection(),
+        stamps_cfg=stamps_cfg,
+        include_debug_cutouts=True,
+    )
+    assert len(out["bright"]) == 1
+    dbg = out["bright"][0].debug_info
+    assert "residual" in dbg
+    assert "radial_model" in dbg
+    assert "dq_mask" in dbg
+    assert np.any(np.abs(dbg["residual"]) > 1.0)
+    assert not np.allclose(dbg["radial_model"], dbg["flux_cutout"])

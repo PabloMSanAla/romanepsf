@@ -390,6 +390,8 @@ def generate_debug_figure1_masking_procedure(
                 legend_elements.append(plt.Line2D([0], [0], color="#ffd600", linestyle="--", linewidth=1.4, label=f"Gaia Companions ({len(comps)})"))
             if legend_elements:
                 ax.legend(handles=legend_elements, loc="upper right", facecolor="#161b22", edgecolor="#30363d", labelcolor="#e6edf3", fontsize=8.0)
+            ax.set_xlim(-0.5, nx - 0.5)
+            ax.set_ylim(-0.5, ny - 0.5)
 
     # Shared colorbar
     cbar_ax = fig.add_axes([0.92, 0.15, 0.015, 0.7])
@@ -1480,7 +1482,7 @@ def generate_all_debug_plots(
         sid = getattr(stamp, "source_id", None) or f"{tier_name}_{idx}"
         dbg = getattr(stamp, "debug_info", None) or {}
 
-        stamp_img = dbg.get("raw_stamp", stamp.data)
+        stamp_img = dbg.get("flux_cutout", dbg.get("raw_stamp", stamp.data))
         mask = dbg.get("unaligned_mask", stamp.mask)
         res_map = dbg.get("residual", np.zeros_like(stamp_img))
         rad_mod = dbg.get("radial_model", stamp_img)

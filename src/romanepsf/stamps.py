@@ -652,9 +652,9 @@ def process_star_stamps(
         faint_size = getattr(stamps_cfg.sizes, "faint", faint_size)
         medium_size = getattr(stamps_cfg.sizes, "medium", medium_size)
         faint_core_protect_finite = getattr(stamps_cfg, "faint_core_protect_finite", faint_core_protect_finite)
-        include_debug_cutouts = getattr(stamps_cfg, "include_debug_cutouts", include_debug_cutouts)
+        include_debug_cutouts = bool(include_debug_cutouts or getattr(stamps_cfg, "include_debug_cutouts", False))
     elif isinstance(stamps_cfg, dict) and "include_debug_cutouts" in stamps_cfg:
-        include_debug_cutouts = bool(stamps_cfg["include_debug_cutouts"])
+        include_debug_cutouts = bool(include_debug_cutouts or stamps_cfg["include_debug_cutouts"])
 
     if max_stars_per_tier is None:
         max_stars_per_tier = {"bright": 20, "medium": 50, "faint": 100}
