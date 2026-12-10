@@ -16,8 +16,8 @@ environment:
   memory_fraction: 0.85        # Memory headroom fraction for process pool
 
 data:
-  detectors_dir: "/Users/pmsanch1/storage/ROMAN/simulated_comissioning/PID1083/detectors"
-  catalog_path: "/Users/pmsanch1/storage/ROMAN/simulated_comissioning/PID1083/detectors/code/r0108301001001001001_0001_wfi_source_catalog.csv"
+  detectors_dir: "."           # Local directory of L2 ASDF files (unused when --file-list / --uri-list is provided)
+  catalog_path: null           # Optional local master catalog CSV/Parquet (null -> uses Gaia HEALPix cache)
   output_dir: "output"
   cache_dir: "cache"
   gaia_cache_dir: "cache/gaia_healpix"
@@ -29,7 +29,7 @@ data:
   gaia_credentials_file: null  # Optional 2-line ESA Gaia credentials file (falls back to GAIA_CREDENTIALS_FILE env var)
   gaia_tap_mirror: "auto"      # Gaia DR3 TAP mirror: 'auto' (ESA -> IRSA -> ARI -> VizieR), 'esa', 'irsa', 'ari', 'vizier'
   sca: "wfi01"                 # Target SCA (1 model per SCA)
-  filter_name: "F146"
+  filter_name: "F146"          # Filter label for FITS headers/plots (e.g. F129, F146, F158)
   detectors: ["wfi01"]
 
 catalog:
@@ -57,7 +57,7 @@ stamps:
     medium: 821                # Medium stamp dimension
     faint: 51                  # Faint stamp dimension
   subpixel_interpolation_order: 3
-  dq_flags_to_mask: ["DO_NOT_USE", "SATURATED", "DROPOUT"]
+  dq_flags_to_mask: ["DO_NOT_USE", "SATURATED", "NONLINEAR", "DROPOUT"]
   faint_core_protect_finite: true
   background:
     annulus_depth: [29.0, 31.0] # Surface brightness depth (mag/arcsec^2) for annular sky estimation
