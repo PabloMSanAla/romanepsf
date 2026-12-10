@@ -634,6 +634,7 @@ def process_star_stamps(
         Processed stamps keyed by tier: 'bright', 'medium', 'faint'.
     """
     # 1. Handle polymorphic configuration argument signatures
+    interp_order = 3
     if isinstance(spikes_cfg, (int, float)):
         max_bright_size = int(spikes_cfg)
         spikes_cfg = None
@@ -644,6 +645,10 @@ def process_star_stamps(
             max_bright_size = sz_dict.get("bright_max", max_bright_size)
             faint_size = sz_dict.get("faint", faint_size)
             medium_size = sz_dict.get("medium", medium_size)
+            if "subpixel_interpolation_order" in stamps_cfg:
+                interp_order = int(stamps_cfg["subpixel_interpolation_order"])
+            if "include_debug_cutouts" in stamps_cfg:
+                include_debug_cutouts = bool(include_debug_cutouts or stamps_cfg["include_debug_cutouts"])
         else:
             max_stars_per_tier = stamps_cfg
             stamps_cfg = None
@@ -652,9 +657,8 @@ def process_star_stamps(
         faint_size = getattr(stamps_cfg.sizes, "faint", faint_size)
         medium_size = getattr(stamps_cfg.sizes, "medium", medium_size)
         faint_core_protect_finite = getattr(stamps_cfg, "faint_core_protect_finite", faint_core_protect_finite)
+        interp_order = int(getattr(stamps_cfg, "subpixel_interpolation_order", interp_order))
         include_debug_cutouts = bool(include_debug_cutouts or getattr(stamps_cfg, "include_debug_cutouts", False))
-    elif isinstance(stamps_cfg, dict) and "include_debug_cutouts" in stamps_cfg:
-        include_debug_cutouts = bool(include_debug_cutouts or stamps_cfg["include_debug_cutouts"])
 
     if max_stars_per_tier is None:
         max_stars_per_tier = {"bright": 20, "medium": 50, "faint": 100}
@@ -884,7 +888,9 @@ def process_star_stamps(
             # 6. Sub-pixel recentering
             sub_dx = cx - ix
             sub_dy = cy - iy
-            aligned_data, aligned_mask = recenter_and_align_stamp(flux_cutout, mask, (sub_dx, sub_dy))
+            aligned_data, aligned_mask = recenter_and_align_stamp(
+                flux_cutout, mask, (sub_dx, sub_dy), order=interp_order
+            )
 
             # 6.25 Empirical core sharpness gate for Faint tier (rejects unflagged saturated/flat-topped cores)
             core_metrics = measure_stamp_core_sharpness(aligned_data, aligned_mask)

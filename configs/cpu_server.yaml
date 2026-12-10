@@ -29,7 +29,7 @@ data:
   gaia_credentials_file: null  # Optional 2-line ESA Gaia credentials file (falls back to GAIA_CREDENTIALS_FILE env var)
   gaia_tap_mirror: "auto"      # Gaia DR3 TAP mirror: 'auto' (ESA -> IRSA -> ARI -> VizieR), 'esa', 'irsa', 'ari', 'vizier'
   sca: "wfi01"                 # Target SCA (1 model per SCA)
-  filter_name: "F146"          # Filter label for FITS headers/plots (e.g. F129, F146, F158)
+  filter_name: "F158"          # Filter label for FITS headers/plots (e.g. F129, F146, F158)
   detectors: ["wfi01"]
 
 catalog:
@@ -47,7 +47,7 @@ tiers:
   mode: "adaptive"            # 'adaptive' (DQ saturation + SNR per exposure) | 'magnitude' (legacy)
   min_snr: 5.0                # Minimum annular SNR at blend_depth (against measured exposure noise)
   max_stars_per_tier:
-    bright: 200                # Reservoir capacity for bright stars (extended wings & spikes)
+    bright: 1000               # Reservoir capacity for bright stars (extended wings & spikes)
     medium: 1000               # Reservoir capacity for medium stars (transition zone)
     faint: 500                 # Reservoir capacity for faint stars (unsaturated core)
 
@@ -56,7 +56,7 @@ stamps:
     bright_max: 2451           # Adaptive bright stamp dimension
     medium: 821                # Medium stamp dimension
     faint: 51                  # Faint stamp dimension
-  subpixel_interpolation_order: 3
+  subpixel_interpolation_order: 1
   dq_flags_to_mask: ["DO_NOT_USE", "SATURATED", "NONLINEAR", "DROPOUT"]
   faint_core_protect_finite: true
   background:
@@ -104,7 +104,7 @@ assembly:
   stack_sigma_clip: 3.0
   weighting: "inverse_variance" # 'inverse_variance' | 'unweighted'
   norm_depth: [20.0, 22.0]     # Surface brightness range (mag/arcsec^2) for normalization & tier spacing
-  blend_depth: [24.0, 25.0]    # Surface brightness range (mag/arcsec^2) for blending & SNR star selection
+  blend_depth: [25.0, 26.0]    # Surface brightness range (mag/arcsec^2) for blending & SNR star selection
   oversampling_faint: 4        # 4x oversampling for faint core
   oversampling_medium: 4       # 4x oversampling for medium transition
   normalize_flux: true
